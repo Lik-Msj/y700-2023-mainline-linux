@@ -1,0 +1,130 @@
+diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
+index 9c7e8cd..eefc68a 100644
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -240,8 +240,6 @@ send_dbus_event_for_client (SensorData     *data,
+ 	GVariantBuilder props_builder;
+ 	GVariant *props_changed = NULL;
+ 
+-	g_return_if_fail (destination_bus_name != NULL);
+-
+ 	g_variant_builder_init (&props_builder, G_VARIANT_TYPE ("a{sv}"));
+ 
+ 	if (mask & PROP_HAS_ACCELEROMETER) {
+@@ -377,15 +375,19 @@ static void
+ send_driver_changed_dbus_event (SensorData   *data,
+ 				DriverType    driver_type)
+ {
+-	if (driver_type == DRIVER_TYPE_ACCEL)
++	if (driver_type == DRIVER_TYPE_ACCEL) {
+ 		send_dbus_event (data, PROP_HAS_ACCELEROMETER);
+-	else if (driver_type == DRIVER_TYPE_LIGHT)
++		send_dbus_event_for_client (data, NULL, PROP_HAS_ACCELEROMETER);
++	} else if (driver_type == DRIVER_TYPE_LIGHT) {
+ 		send_dbus_event (data, PROP_HAS_AMBIENT_LIGHT);
+-	else if (driver_type == DRIVER_TYPE_PROXIMITY)
++		send_dbus_event_for_client (data, NULL, PROP_HAS_AMBIENT_LIGHT);
++	} else if (driver_type == DRIVER_TYPE_PROXIMITY) {
+ 		send_dbus_event (data, PROP_HAS_PROXIMITY);
+-	else if (driver_type == DRIVER_TYPE_COMPASS)
++		send_dbus_event_for_client (data, NULL, PROP_HAS_PROXIMITY);
++	} else if (driver_type == DRIVER_TYPE_COMPASS) {
+ 		send_dbus_event (data, PROP_HAS_COMPASS);
+-	else
++		send_dbus_event_for_client (data, NULL, PROP_HAS_COMPASS);
++	} else
+ 		g_assert_not_reached ();
+ }
+ 
+@@ -723,6 +725,37 @@ bus_acquired_handler (GDBusConnection *connection,
+     };
+ 	guint i;
+ 
++	/* Initialize udev + discover/open sensors BEFORE RequestName so clients
++	 * (e.g. gnome-shell) never race SSC QRTR init and cache HasAccelerometer=false. */
++	data->client = g_udev_client_new (subsystems);
++
++	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
++		data->clients[i] = create_clients_hash_table ();
++		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
++	}
++
++	if (find_sensors (data->client, data)) {
++		g_signal_connect (G_OBJECT (data->client), "uevent",
++				  G_CALLBACK (sensor_changes), data);
++
++		for (i = 0; i < NUM_SENSOR_TYPES; i++) {
++			SensorDevice *sensor_device;
++
++			if (!driver_type_exists (data, i))
++				continue;
++
++			sensor_device = driver_open (DRIVER_FOR_TYPE(i), UDEV_DEVICE_FOR_TYPE(i),
++						     driver_type_to_callback_func (data->drivers[i]->type), data);
++			if (!sensor_device) {
++				DRIVER_FOR_TYPE(i) = NULL;
++				g_clear_object (&UDEV_DEVICE_FOR_TYPE(i));
++				continue;
++			}
++
++			DEVICE_FOR_TYPE(i) = sensor_device;
++		}
++	}
++
+ 	g_dbus_connection_register_object (connection,
+ 					   SENSOR_PROXY_DBUS_PATH,
+ 					   data->introspection_data->interfaces[0],
+@@ -739,12 +772,6 @@ bus_acquired_handler (GDBusConnection *connection,
+ 					   NULL,
+ 					   NULL);
+ 
+-	/* Initialize DBus clients hash table before DBus is fully exposed */
+-	data->client = g_udev_client_new (subsystems);
+-
+-	for (guint i = 0; i < NUM_SENSOR_TYPES; i++)
+-		data->clients[i] = create_clients_hash_table ();
+-
+ 	data->connection = g_object_ref (connection);
+ }
+ 
+@@ -754,38 +781,14 @@ name_acquired_handler (GDBusConnection *connection,
+ 		       gpointer         user_data)
+ {
+ 	SensorData *data = user_data;
+-	guint i;
+-
+-	if (!find_sensors (data->client, data))
+-		goto bail;
+-
+-	g_signal_connect (G_OBJECT (data->client), "uevent",
+-			  G_CALLBACK (sensor_changes), data);
+-
+-	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
+-		SensorDevice *sensor_device;
+-
+-		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
+-
+-		if (!driver_type_exists (data, i))
+-			continue;
+-
+-		sensor_device = driver_open (DRIVER_FOR_TYPE(i), UDEV_DEVICE_FOR_TYPE(i),
+-					     driver_type_to_callback_func (data->drivers[i]->type), data);
+-		if (!sensor_device) {
+-			DRIVER_FOR_TYPE(i) = NULL;
+-			g_clear_object (&UDEV_DEVICE_FOR_TYPE(i));
+-			continue;
+-		}
+-
+-		DEVICE_FOR_TYPE(i) = sensor_device;
+-	}
+ 
+ 	if (!any_sensors_left (data))
+ 		goto bail;
+ 
+ 	send_dbus_event (data, PROP_ALL);
+ 	send_dbus_event (data, PROP_ALL_COMPASS);
++	send_dbus_event_for_client (data, NULL,
++				    PROP_HAS_ACCELEROMETER | PROP_HAS_AMBIENT_LIGHT | PROP_HAS_PROXIMITY);
+ 	return;
+ 
+ bail:

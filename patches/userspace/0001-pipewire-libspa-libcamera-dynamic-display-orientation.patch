@@ -1,0 +1,126 @@
+--- spa/plugins/libcamera/libcamera-source.cpp.orig	2026-12-20 18:30:01.923305645 -0800
++++ spa/plugins/libcamera/libcamera-source.cpp	2026-12-20 18:30:26.259508830 -0800
+@@ -5,13 +5,19 @@
+ /* SPDX-License-Identifier: MIT */
+ 
+ #include <array>
++#include <atomic>
+ #include <cstddef>
++#include <cstdio>
++#include <cstdlib>
+ #include <limits>
+ #include <optional>
+ #include <type_traits>
+ #include <utility>
+ 
++#include <fcntl.h>
+ #include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
+ 
+ #include <spa/support/plugin.h>
+ #include <spa/support/log.h>
+@@ -37,6 +43,7 @@
+ 
+ #include <libcamera/camera.h>
+ #include <libcamera/control_ids.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/stream.h>
+ #include <libcamera/formats.h>
+ #include <libcamera/framebuffer.h>
+@@ -1031,6 +1038,8 @@
+ 	);
+ }
+ 
++static uint32_t y700_compute_videotransform(const struct impl *impl);
++
+ void handle_completed_request(struct impl *impl, libcamera::Request *request)
+ {
+ 	const auto request_id = request->cookie();
+@@ -1096,6 +1105,10 @@
+ 		b->h->dts_offset = 0;
+ 	}
+ 
++	if (b->videotransform) {
++		b->videotransform->transform = y700_compute_videotransform(impl);
++	}
++
+ 	for (std::size_t i = 0; i < b->outbuf->n_datas; i++) {
+ 		auto *d = &b->outbuf->datas[i];
+ 
+@@ -1192,6 +1205,65 @@
+ 	return SPA_META_TRANSFORMATION_None;
+ }
+ 
++static uint32_t y700_read_display_transform(void)
++{
++	static std::atomic<int64_t> last_ns{-1};
++	static std::atomic<uint32_t> cached_transform{1};
++
++	struct timespec ts;
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
++		int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++		int64_t prev_ns = last_ns.load(std::memory_order_relaxed);
++		if (prev_ns >= 0 && (now_ns - prev_ns) < 50000000LL)
++			return cached_transform.load(std::memory_order_relaxed);
++		last_ns.store(now_ns, std::memory_order_relaxed);
++	}
++
++	const char *runtime_dir = std::getenv("XDG_RUNTIME_DIR");
++	char path[256];
++	std::snprintf(path, sizeof(path), "%s/y700-display-transform",
++			(runtime_dir && runtime_dir[0]) ? runtime_dir : "/run/user/1000");
++
++	uint32_t transform = 1;
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd >= 0) {
++		char buf[16];
++		ssize_t n = read(fd, buf, sizeof(buf) - 1);
++		close(fd);
++		if (n > 0 && buf[0] >= '0' && buf[0] <= '3')
++			transform = (uint32_t)(buf[0] - '0');
++	}
++	cached_transform.store(transform, std::memory_order_relaxed);
++	return transform;
++}
++
++static uint32_t y700_compute_videotransform(const struct impl *impl)
++{
++	const uint32_t base =
++		libcamera_orientation_to_spa_transform_value(impl->config->orientation);
++	if (base > SPA_META_TRANSFORMATION_270 || !impl->camera)
++		return base;
++
++	const auto loc = impl->camera->properties().get(properties::Location);
++	if (!loc || (*loc != properties::CameraLocationFront &&
++		     *loc != properties::CameraLocationBack))
++		return base;
++
++	/*
++	 * DT sensor rotations are calibrated for Portrait Normal (Mutter DSI-1
++	 * transform = 1, narrow USB-C port at bottom). When the tablet rotates
++	 * to Mutter transform T in {0, 1, 2, 3}:
++	 *   delta = (T - 1) mod 4 = clockwise 90-deg steps of physical chassis.
++	 *   Back cameras  (-Z optical axis): effective = (base + delta) mod 4
++	 *   Front camera  (+Z optical axis): effective = (base - delta) mod 4
++	 */
++	const uint32_t disp_t = y700_read_display_transform();
++	const uint32_t delta = (disp_t + 3u) & 3u;
++	if (*loc == properties::CameraLocationFront)
++		return (base + 4u - delta) & 3u;
++	return (base + delta) & 3u;
++}
++
+ int
+ spa_libcamera_alloc_buffers(struct impl *impl, struct port *port,
+ 		       struct spa_buffer **buffers,
+@@ -1233,8 +1305,7 @@
+ 		b->videotransform = (struct spa_meta_videotransform*)spa_buffer_find_meta_data(
+ 			buffers[i], SPA_META_VideoTransform, sizeof(*b->videotransform));
+ 		if (b->videotransform) {
+-			b->videotransform->transform =
+-				libcamera_orientation_to_spa_transform_value(impl->config->orientation);
++			b->videotransform->transform = y700_compute_videotransform(impl);
+ 			spa_log_debug(impl->log, "Setting videotransform for buffer %u to %u",
+ 				i, b->videotransform->transform);
+ 

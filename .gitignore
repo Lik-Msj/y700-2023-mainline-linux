@@ -1,0 +1,8 @@
+build/
+out/
+src/
+*.img
+*.dtb
+*.ko
+*.tar.*
+.DS_Store

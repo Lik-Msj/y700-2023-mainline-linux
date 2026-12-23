@@ -1,0 +1,279 @@
+diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
+index 9c7e8cd..20c5714 100644
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -54,6 +54,9 @@ typedef struct {
+ 
+ 	/* Accelerometer */
+ 	OrientationUp previous_orientation;
++	OrientationUp pending_orientation;
++	guint         orientation_debounce_id;
++	guint         orientation_commit_id;
+ 	Tilt          previous_tilt;
+ 
+ 	/* Light */
+@@ -240,8 +243,6 @@ send_dbus_event_for_client (SensorData     *data,
+ 	GVariantBuilder props_builder;
+ 	GVariant *props_changed = NULL;
+ 
+-	g_return_if_fail (destination_bus_name != NULL);
+-
+ 	g_variant_builder_init (&props_builder, G_VARIANT_TYPE ("a{sv}"));
+ 
+ 	if (mask & PROP_HAS_ACCELEROMETER) {
+@@ -377,15 +378,19 @@ static void
+ send_driver_changed_dbus_event (SensorData   *data,
+ 				DriverType    driver_type)
+ {
+-	if (driver_type == DRIVER_TYPE_ACCEL)
++	if (driver_type == DRIVER_TYPE_ACCEL) {
+ 		send_dbus_event (data, PROP_HAS_ACCELEROMETER);
+-	else if (driver_type == DRIVER_TYPE_LIGHT)
++		send_dbus_event_for_client (data, NULL, PROP_HAS_ACCELEROMETER);
++	} else if (driver_type == DRIVER_TYPE_LIGHT) {
+ 		send_dbus_event (data, PROP_HAS_AMBIENT_LIGHT);
+-	else if (driver_type == DRIVER_TYPE_PROXIMITY)
++		send_dbus_event_for_client (data, NULL, PROP_HAS_AMBIENT_LIGHT);
++	} else if (driver_type == DRIVER_TYPE_PROXIMITY) {
+ 		send_dbus_event (data, PROP_HAS_PROXIMITY);
+-	else if (driver_type == DRIVER_TYPE_COMPASS)
++		send_dbus_event_for_client (data, NULL, PROP_HAS_PROXIMITY);
++	} else if (driver_type == DRIVER_TYPE_COMPASS) {
+ 		send_dbus_event (data, PROP_HAS_COMPASS);
+-	else
++		send_dbus_event_for_client (data, NULL, PROP_HAS_COMPASS);
++	} else
+ 		g_assert_not_reached ();
+ }
+ 
+@@ -723,6 +728,37 @@ bus_acquired_handler (GDBusConnection *connection,
+     };
+ 	guint i;
+ 
++	/* Initialize udev + discover/open sensors BEFORE RequestName so clients
++	 * (e.g. gnome-shell) never race SSC QRTR init and cache HasAccelerometer=false. */
++	data->client = g_udev_client_new (subsystems);
++
++	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
++		data->clients[i] = create_clients_hash_table ();
++		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
++	}
++
++	if (find_sensors (data->client, data)) {
++		g_signal_connect (G_OBJECT (data->client), "uevent",
++				  G_CALLBACK (sensor_changes), data);
++
++		for (i = 0; i < NUM_SENSOR_TYPES; i++) {
++			SensorDevice *sensor_device;
++
++			if (!driver_type_exists (data, i))
++				continue;
++
++			sensor_device = driver_open (DRIVER_FOR_TYPE(i), UDEV_DEVICE_FOR_TYPE(i),
++						     driver_type_to_callback_func (data->drivers[i]->type), data);
++			if (!sensor_device) {
++				DRIVER_FOR_TYPE(i) = NULL;
++				g_clear_object (&UDEV_DEVICE_FOR_TYPE(i));
++				continue;
++			}
++
++			DEVICE_FOR_TYPE(i) = sensor_device;
++		}
++	}
++
+ 	g_dbus_connection_register_object (connection,
+ 					   SENSOR_PROXY_DBUS_PATH,
+ 					   data->introspection_data->interfaces[0],
+@@ -739,12 +775,6 @@ bus_acquired_handler (GDBusConnection *connection,
+ 					   NULL,
+ 					   NULL);
+ 
+-	/* Initialize DBus clients hash table before DBus is fully exposed */
+-	data->client = g_udev_client_new (subsystems);
+-
+-	for (guint i = 0; i < NUM_SENSOR_TYPES; i++)
+-		data->clients[i] = create_clients_hash_table ();
+-
+ 	data->connection = g_object_ref (connection);
+ }
+ 
+@@ -754,38 +784,14 @@ name_acquired_handler (GDBusConnection *connection,
+ 		       gpointer         user_data)
+ {
+ 	SensorData *data = user_data;
+-	guint i;
+-
+-	if (!find_sensors (data->client, data))
+-		goto bail;
+-
+-	g_signal_connect (G_OBJECT (data->client), "uevent",
+-			  G_CALLBACK (sensor_changes), data);
+-
+-	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
+-		SensorDevice *sensor_device;
+-
+-		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
+-
+-		if (!driver_type_exists (data, i))
+-			continue;
+-
+-		sensor_device = driver_open (DRIVER_FOR_TYPE(i), UDEV_DEVICE_FOR_TYPE(i),
+-					     driver_type_to_callback_func (data->drivers[i]->type), data);
+-		if (!sensor_device) {
+-			DRIVER_FOR_TYPE(i) = NULL;
+-			g_clear_object (&UDEV_DEVICE_FOR_TYPE(i));
+-			continue;
+-		}
+-
+-		DEVICE_FOR_TYPE(i) = sensor_device;
+-	}
+ 
+ 	if (!any_sensors_left (data))
+ 		goto bail;
+ 
+ 	send_dbus_event (data, PROP_ALL);
+ 	send_dbus_event (data, PROP_ALL_COMPASS);
++	send_dbus_event_for_client (data, NULL,
++				    PROP_HAS_ACCELEROMETER | PROP_HAS_AMBIENT_LIGHT | PROP_HAS_PROXIMITY);
+ 	return;
+ 
+ bail:
+@@ -844,6 +850,59 @@ maybe_notify_sensor_startup_finished (SensorData *data,
+ 	}
+ }
+ 
++#define ORIENTATION_DEBOUNCE_MS 500
++#define ORIENTATION_PRECAPTURE_MS 45
++
++static gboolean
++orientation_commit_cb (gpointer user_data)
++{
++	SensorData *data = user_data;
++	OrientationUp tmp;
++
++	data->orientation_commit_id = 0;
++	if (data->pending_orientation == ORIENTATION_UNDEFINED ||
++	    data->pending_orientation == data->previous_orientation)
++		return G_SOURCE_REMOVE;
++
++	tmp = data->previous_orientation;
++	data->previous_orientation = data->pending_orientation;
++	data->pending_orientation = ORIENTATION_UNDEFINED;
++	send_dbus_event (data, PROP_ACCELEROMETER_ORIENTATION);
++	g_debug ("Emitted debounced orientation changed: from %s to %s",
++		 orientation_to_string (tmp),
++		 orientation_to_string (data->previous_orientation));
++
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean
++orientation_prepare_cb (gpointer user_data)
++{
++	SensorData *data = user_data;
++
++	data->orientation_debounce_id = 0;
++	if (data->pending_orientation == ORIENTATION_UNDEFINED ||
++	    data->pending_orientation == data->previous_orientation)
++		return G_SOURCE_REMOVE;
++
++	if (data->connection) {
++		g_dbus_connection_emit_signal (data->connection,
++					       NULL,
++					       SENSOR_PROXY_DBUS_PATH,
++					       SENSOR_PROXY_IFACE_NAME,
++					       "Y700OrientationWillChange",
++					       g_variant_new ("(ss)",
++							      orientation_to_string (data->previous_orientation),
++							      orientation_to_string (data->pending_orientation)),
++					       NULL);
++	}
++	g_clear_handle_id (&data->orientation_commit_id, g_source_remove);
++	data->orientation_commit_id = g_timeout_add (ORIENTATION_PRECAPTURE_MS,
++						     orientation_commit_cb,
++						     data);
++	return G_SOURCE_REMOVE;
++}
++
+ static void
+ accel_changed_func (SensorDevice *sensor_device,
+ 		    gpointer      readings_data,
+@@ -863,15 +922,38 @@ accel_changed_func (SensorDevice *sensor_device,
+ 					readings->accel_x, readings->accel_y, readings->accel_z,
+ 					readings->scale);
+ 
+-	if (data->previous_orientation != orientation) {
+-		OrientationUp tmp;
+-
+-		tmp = data->previous_orientation;
++	if (data->previous_orientation == ORIENTATION_UNDEFINED &&
++	    orientation != ORIENTATION_UNDEFINED) {
++		g_clear_handle_id (&data->orientation_debounce_id, g_source_remove);
++		g_clear_handle_id (&data->orientation_commit_id, g_source_remove);
++		data->pending_orientation = ORIENTATION_UNDEFINED;
+ 		data->previous_orientation = orientation;
+ 		send_dbus_event (data, PROP_ACCELEROMETER_ORIENTATION);
+-		g_debug ("Emitted orientation changed: from %s to %s",
+-			 orientation_to_string (tmp),
++		g_debug ("Emitted initial orientation: %s",
+ 			 orientation_to_string (data->previous_orientation));
++	} else if (orientation == data->previous_orientation) {
++		if (data->orientation_debounce_id != 0 || data->orientation_commit_id != 0) {
++			g_debug ("Cancelled pending orientation %s (returned to %s)",
++				 orientation_to_string (data->pending_orientation),
++				 orientation_to_string (data->previous_orientation));
++			g_clear_handle_id (&data->orientation_debounce_id, g_source_remove);
++			g_clear_handle_id (&data->orientation_commit_id, g_source_remove);
++			data->pending_orientation = ORIENTATION_UNDEFINED;
++		}
++	} else if (orientation != ORIENTATION_UNDEFINED) {
++		if (orientation != data->pending_orientation ||
++		    (data->orientation_debounce_id == 0 && data->orientation_commit_id == 0)) {
++			g_clear_handle_id (&data->orientation_debounce_id, g_source_remove);
++			g_clear_handle_id (&data->orientation_commit_id, g_source_remove);
++			data->pending_orientation = orientation;
++			data->orientation_debounce_id = g_timeout_add (ORIENTATION_DEBOUNCE_MS,
++								       orientation_prepare_cb,
++								       data);
++			g_debug ("Debouncing orientation change: %s -> %s (%d ms)",
++				 orientation_to_string (data->previous_orientation),
++				 orientation_to_string (orientation),
++				 ORIENTATION_DEBOUNCE_MS);
++		}
+ 	}
+ 
+ 	tilt = tilt_calc (data->previous_tilt,
+@@ -1000,6 +1082,9 @@ free_sensor_data (SensorData *data)
+ 	if (data == NULL)
+ 		return;
+ 
++	g_clear_handle_id (&data->orientation_debounce_id, g_source_remove);
++	g_clear_handle_id (&data->orientation_commit_id, g_source_remove);
++
+ 	if (data->name_id != 0) {
+ 		g_bus_unown_name (data->name_id);
+ 		data->name_id = 0;
+@@ -1167,6 +1252,7 @@ int main (int argc, char **argv)
+ 
+ 	data = g_new0 (SensorData, 1);
+ 	data->previous_orientation = ORIENTATION_UNDEFINED;
++	data->pending_orientation = ORIENTATION_UNDEFINED;
+ 	data->previous_tilt = TILT_UNDEFINED;
+ 	data->uses_lux = TRUE;
+ 
+diff --git a/src/net.hadess.SensorProxy.xml b/src/net.hadess.SensorProxy.xml
+index 56f0ecf..7b74dc7 100644
+--- a/src/net.hadess.SensorProxy.xml
++++ b/src/net.hadess.SensorProxy.xml
+@@ -57,6 +57,11 @@
+     -->
+     <property name="AccelerometerOrientation" type="s" access="read"/>
+ 
++    <signal name="Y700OrientationWillChange">
++      <arg name="old_orientation" type="s"/>
++      <arg name="new_orientation" type="s"/>
++    </signal>
++
+     <!--
+         AccelerometerTilt:
+ 

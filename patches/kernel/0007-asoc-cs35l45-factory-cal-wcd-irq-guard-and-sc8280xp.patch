@@ -1,0 +1,300 @@
+From: CodeCodeV <dev@codecodev.com>
+Subject: [PATCH] ASoC: cs35l45 / wcd-common / sc8280xp: persist factory cal & guard SoundWire IRQ
+
+Reapply factory speaker impedance calibration across CS35L45A hardware
+hibernate, guard NULL regmap/IRQ in WCD938x SoundWire interrupt handler, and
+align sc8280xp machine links.
+
+---
+diff --git a/sound/soc/codecs/cs35l45.c b/sound/soc/codecs/cs35l45.c
+index 005a4379b..16ec2dfea 100644
+--- a/sound/soc/codecs/cs35l45.c
++++ b/sound/soc/codecs/cs35l45.c
+@@ -11,6 +11,8 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/property.h>
+ #include <linux/firmware.h>
++#include <linux/firmware/cirrus/cs_dsp.h>
++#include <linux/firmware/cirrus/wmfw.h>
+ #include <linux/regulator/consumer.h>
+ #include <sound/core.h>
+ #include <sound/pcm.h>
+@@ -112,6 +114,72 @@ static int cs35l45_global_en_ev(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+ 
++static void cs35l45_stage_cal_before_run(struct cs35l45_private *cs35l45)
++{
++	struct cs_dsp *dsp = &cs35l45->dsp.cs_dsp;
++	struct cs_dsp_coeff_ctl *ctls[4];
++	u32 cal_r = READ_ONCE(cs35l45->cal_r);
++	u32 cal_amb = READ_ONCE(cs35l45->cal_ambient);
++	__be32 vals[4];
++	int i;
++
++	if (!READ_ONCE(cs35l45->cal_valid) || cal_r < 4000 || cal_r > 25000)
++		return;
++
++	mutex_lock(&dsp->pwr_lock);
++	ctls[0] = cs_dsp_get_ctl(dsp, "CAL_R", WMFW_ADSP2_XM, 0xcd);
++	ctls[1] = cs_dsp_get_ctl(dsp, "CAL_STATUS", WMFW_ADSP2_XM, 0xcd);
++	ctls[2] = cs_dsp_get_ctl(dsp, "CAL_CHECKSUM", WMFW_ADSP2_XM, 0xcd);
++	ctls[3] = cs_dsp_get_ctl(dsp, "CAL_AMBIENT", WMFW_ADSP2_XM, 0xcd);
++	for (i = 0; i < 4; i++) {
++		if (!ctls[i] || !ctls[i]->enabled || ctls[i]->len < sizeof(__be32)) {
++			mutex_unlock(&dsp->pwr_lock);
++			return;
++		}
++	}
++
++	vals[0] = cpu_to_be32(cal_r);
++	vals[1] = cpu_to_be32(1);
++	vals[2] = cpu_to_be32(cal_r + 1);
++	vals[3] = cpu_to_be32(cal_amb ? cal_amb : 23);
++
++	/*
++	 * Populate ctl->cache before cs_dsp_run() so cs_dsp_coeff_sync_controls()
++	 * writes all 4 values into XMEM while the Halo DSP core is still halted.
++	 */
++	for (i = 0; i < 4; i++) {
++		memcpy(ctls[i]->cache, &vals[i], sizeof(__be32));
++		ctls[i]->set = 1;
++	}
++	mutex_unlock(&dsp->pwr_lock);
++	dev_info(cs35l45->dev, "Staged Halo DSP factory calibration (Re=%u, ambient=%uC)\n",
++		 cal_r, cal_amb ? cal_amb : 23);
++}
++
++static void cs35l45_clear_cal_sync_flags(struct cs35l45_private *cs35l45)
++{
++	static const char * const names[] = { "CAL_R", "CAL_STATUS", "CAL_CHECKSUM" };
++	struct cs_dsp *dsp = &cs35l45->dsp.cs_dsp;
++	struct cs_dsp_coeff_ctl *ctl;
++	int i;
++
++	if (!READ_ONCE(cs35l45->cal_valid))
++		return;
++
++	/*
++	 * Prevent cs_dsp_coeff_sync_controls() from re-writing CAL_CHECKSUM /
++	 * CAL_STATUS / CAL_R in reverse list order on hibernate wake while the
++	 * Halo DSP core is already running and has latched CAL_R_SELECTED.
++	 */
++	mutex_lock(&dsp->pwr_lock);
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		ctl = cs_dsp_get_ctl(dsp, names[i], WMFW_ADSP2_XM, 0xcd);
++		if (ctl)
++			ctl->set = 0;
++	}
++	mutex_unlock(&dsp->pwr_lock);
++}
++
+ static int cs35l45_dsp_preload_ev(struct snd_soc_dapm_widget *w,
+ 				  struct snd_kcontrol *kcontrol, int event)
+ {
+@@ -132,7 +200,12 @@ static int cs35l45_dsp_preload_ev(struct snd_soc_dapm_widget *w,
+ 		regmap_set_bits(cs35l45->regmap, CS35L45_PWRMGT_CTL,
+ 				   CS35L45_MEM_RDY_MASK);
+ 
+-		return wm_adsp_event(w, kcontrol, event);
++		flush_work(&cs35l45->dsp.boot_work);
++		cs35l45_stage_cal_before_run(cs35l45);
++		ret = wm_adsp_event(w, kcontrol, event);
++		if (!ret)
++			cs35l45_clear_cal_sync_flags(cs35l45);
++		return ret;
+ 	case SND_SOC_DAPM_PRE_PMD:
+ 		if (cs35l45->dsp.preloaded)
+ 			return 0;
+@@ -149,6 +222,73 @@ static int cs35l45_dsp_preload_ev(struct snd_soc_dapm_widget *w,
+ 	}
+ }
+ 
++static ssize_t cal_r_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct cs35l45_private *cs35l45 = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(cs35l45->cal_r));
++}
++
++static ssize_t cal_r_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct cs35l45_private *cs35l45 = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val == 0) {
++		WRITE_ONCE(cs35l45->cal_valid, false);
++		WRITE_ONCE(cs35l45->cal_r, 0);
++		return count;
++	}
++	if (val < 4000 || val > 25000)
++		return -EINVAL;
++
++	WRITE_ONCE(cs35l45->cal_r, val);
++	if (!READ_ONCE(cs35l45->cal_ambient))
++		WRITE_ONCE(cs35l45->cal_ambient, 23);
++	WRITE_ONCE(cs35l45->cal_valid, true);
++	return count;
++}
++
++static ssize_t cal_ambient_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct cs35l45_private *cs35l45 = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(cs35l45->cal_ambient));
++}
++
++static ssize_t cal_ambient_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct cs35l45_private *cs35l45 = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &val);
++	if (ret || val < 5 || val > 60)
++		return -EINVAL;
++
++	WRITE_ONCE(cs35l45->cal_ambient, val);
++	return count;
++}
++
++static DEVICE_ATTR_RW(cal_r);
++static DEVICE_ATTR_RW(cal_ambient);
++
++static struct attribute *cs35l45_cal_attrs[] = {
++	&dev_attr_cal_r.attr,
++	&dev_attr_cal_ambient.attr,
++	NULL,
++};
++
++static const struct attribute_group cs35l45_cal_group = {
++	.attrs = cs35l45_cal_attrs,
++};
++
+ static int cs35l45_dsp_audio_ev(struct snd_soc_dapm_widget *w,
+ 				struct snd_kcontrol *kcontrol, int event)
+ {
+@@ -1473,6 +1613,10 @@ int cs35l45_probe(struct cs35l45_private *cs35l45)
+ 	if (ret < 0)
+ 		goto err_dsp;
+ 
++	ret = devm_device_add_group(dev, &cs35l45_cal_group);
++	if (ret)
++		dev_warn(dev, "Failed to register calibration sysfs group: %d\n", ret);
++
+ 	pm_runtime_put_autosuspend(cs35l45->dev);
+ 
+ 	return 0;
+@@ -1514,6 +1658,7 @@ EXPORT_GPL_DEV_PM_OPS(cs35l45_pm_ops) = {
+ 	NOIRQ_SYSTEM_SLEEP_PM_OPS(cs35l45_sys_suspend_noirq, cs35l45_sys_resume_noirq)
+ };
+ 
++MODULE_IMPORT_NS("FW_CS_DSP");
+ MODULE_DESCRIPTION("ASoC CS35L45 driver");
+ MODULE_AUTHOR("James Schulman, Cirrus Logic Inc, <james.schulman@cirrus.com>");
+ MODULE_AUTHOR("Richard Fitzgerald <rf@opensource.cirrus.com>");
+diff --git a/sound/soc/codecs/cs35l45.h b/sound/soc/codecs/cs35l45.h
+index 7a790d2ac..cb391d763 100644
+--- a/sound/soc/codecs/cs35l45.h
++++ b/sound/soc/codecs/cs35l45.h
+@@ -501,6 +501,9 @@ struct cs35l45_private {
+ 	unsigned int i2c_addr;
+ 	enum control_bus_type bus_type;
+ 	struct regmap_irq_chip_data *irq_data;
++	u32 cal_r;
++	u32 cal_ambient;
++	bool cal_valid;
+ };
+ 
+ extern const struct dev_pm_ops cs35l45_pm_ops;
+diff --git a/sound/soc/codecs/wcd-common.c b/sound/soc/codecs/wcd-common.c
+index 9016e9745..d0b0186e7 100644
+--- a/sound/soc/codecs/wcd-common.c
++++ b/sound/soc/codecs/wcd-common.c
+@@ -126,15 +126,25 @@ int wcd_interrupt_callback(struct sdw_slave *slave, struct irq_domain *slave_irq
+ 		unsigned int wcd_intr_status2)
+ {
+ 	struct regmap *regmap = dev_get_regmap(&slave->dev, NULL);
+-	u32 sts1, sts2, sts3;
++	u32 sts1 = 0, sts2 = 0, sts3 = 0;
++	int ret, retries = 32;
++
++	if (!regmap || !slave_irq)
++		return IRQ_NONE;
+ 
+ 	do {
+ 		handle_nested_irq(irq_find_mapping(slave_irq, 0));
+-		regmap_read(regmap, wcd_intr_status0, &sts1);
+-		regmap_read(regmap, wcd_intr_status1, &sts2);
+-		regmap_read(regmap, wcd_intr_status2, &sts3);
+-
+-	} while (sts1 || sts2 || sts3);
++		ret = regmap_read(regmap, wcd_intr_status0, &sts1);
++		if (ret)
++			break;
++		ret = regmap_read(regmap, wcd_intr_status1, &sts2);
++		if (ret)
++			break;
++		ret = regmap_read(regmap, wcd_intr_status2, &sts3);
++		if (ret)
++			break;
++
++	} while ((sts1 || sts2 || sts3) && --retries);
+ 
+ 	return IRQ_HANDLED;
+ }
+diff --git a/sound/soc/codecs/wcd938x-sdw.c b/sound/soc/codecs/wcd938x-sdw.c
+index e5ad36841..5639aa6b3 100644
+--- a/sound/soc/codecs/wcd938x-sdw.c
++++ b/sound/soc/codecs/wcd938x-sdw.c
+@@ -145,6 +145,9 @@ static int wcd9380_interrupt_callback(struct sdw_slave *slave,
+ {
+ 	struct wcd938x_sdw_priv *wcd = dev_get_drvdata(&slave->dev);
+ 
++	if (!wcd || !wcd->is_tx || !wcd->slave_irq)
++		return IRQ_NONE;
++
+ 	return wcd_interrupt_callback(slave, wcd->slave_irq, WCD938X_DIGITAL_INTR_STATUS_0,
+ 				WCD938X_DIGITAL_INTR_STATUS_1, WCD938X_DIGITAL_INTR_STATUS_2);
+ }
+@@ -1181,9 +1184,10 @@ static int wcd9380_probe(struct sdw_slave *pdev,
+ 	wcd->sdev = pdev;
+ 	dev_set_drvdata(dev, wcd);
+ 
+-	pdev->prop.scp_int1_mask = SDW_SCP_INT1_IMPL_DEF |
+-					SDW_SCP_INT1_BUS_CLASH |
++	pdev->prop.scp_int1_mask = SDW_SCP_INT1_BUS_CLASH |
+ 					SDW_SCP_INT1_PARITY;
++	if (wcd->is_tx)
++		pdev->prop.scp_int1_mask |= SDW_SCP_INT1_IMPL_DEF;
+ 	pdev->prop.lane_control_support = true;
+ 	pdev->prop.simple_clk_stop_capable = true;
+ 	if (wcd->is_tx) {
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 43b18a2f1..dcf0ccd79 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -61,6 +61,9 @@ static const struct snd_soc_dapm_widget max98090_dapm_widgets[] = {
+ static const struct snd_soc_dapm_widget y700_dapm_widgets[] = {
+ 	SND_SOC_DAPM_SPK("Speaker Left", NULL),
+ 	SND_SOC_DAPM_SPK("Speaker Right", NULL),
++	SND_SOC_DAPM_HP("Headphone Jack", NULL),
++	SND_SOC_DAPM_MIC("Mic Jack", NULL),
++	SND_SOC_DAPM_SPK("DP0 Jack", NULL),
+ };
+ 
+ struct qcom_snd_soc_common {
+@@ -531,6 +534,7 @@ static const struct qcom_snd_soc_common y700_priv_data = {
+ 	.driver_name = "sm8475",
+ 	.dapm_widgets = y700_dapm_widgets,
+ 	.num_dapm_widgets = ARRAY_SIZE(y700_dapm_widgets),
++	.wcd_jack = true,
+ 	.mi2s_bclk_enable = true,
+ 	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
+ 			 SND_SOC_DAIFMT_NB_NF |

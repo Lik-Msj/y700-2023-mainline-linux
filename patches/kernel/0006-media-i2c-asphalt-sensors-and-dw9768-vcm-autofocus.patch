@@ -1,0 +1,340 @@
+From: CodeCodeV <dev@codecodev.com>
+Subject: [PATCH] media: i2c: asphalt-sensors & dw9768: CCI burst, warm autosuspend & lazy VCM PM
+
+Fix HI1339/S5K4H7/SC202CS exposure/gain controls, add 8-byte CCI burst writes
+and 15s warm autosuspend (~0.21-0.26s hot lens switching), and add lazy power
+management for rear GT9768/DW9768 VCM autofocus.
+
+---
+diff --git a/drivers/media/i2c/asphalt-sensors.c b/drivers/media/i2c/asphalt-sensors.c
+index 429fb5a28..f09b16d87 100644
+--- a/drivers/media/i2c/asphalt-sensors.c
++++ b/drivers/media/i2c/asphalt-sensors.c
+@@ -8,6 +8,7 @@
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
++#include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <media/v4l2-cci.h>
+ #include <media/v4l2-ctrls.h>
+@@ -54,8 +55,9 @@ static const struct asphalt_info hi1339_info = {
+ 	.lanes = 4,
+ 	.margin = 4,
+ 	.min_exposure = 4,
+-	.gain_min = 0,
+-	.gain_max = 240,
++	/* HI1339 gain = (reg_0x0212 + 16) / 16 -> expose linear 16..256 (1x..16x) */
++	.gain_min = 16,
++	.gain_max = 256,
+ 	TABLES(hi1339),
+ };
+ static const struct asphalt_info s5k4h7_info = {
+@@ -110,6 +112,7 @@ struct asphalt_sensor {
+ 	struct v4l2_ctrl *exposure;
+ 	struct mutex lock;
+ 	bool streaming;
++	bool regs_loaded;
+ };
+ static struct asphalt_sensor *to_sensor(struct v4l2_subdev *sd)
+ {
+@@ -117,15 +120,49 @@ static struct asphalt_sensor *to_sensor(struct v4l2_subdev *sd)
+ }
+ static int write_table(struct asphalt_sensor *s, const struct asphalt_table *t)
+ {
+-	unsigned int i;
++	unsigned int i = 0;
+ 	int ret;
+-	for (i = 0; i < t->count; i++) {
++
++	while (i < t->count) {
++		/*
++		 * HI1339 loads ~3.8 KB of sequential SRAM firmware at 0x2000+.
++		 * Burst up to 8 consecutive 8-bit writes per CCI transfer
++		 * (2-byte addr + 8 data bytes <= QCOM CCI v2 max_write_len 11)
++		 * to cut cold camera open time from ~2.2 s down to ~0.3 s.
++		 */
++		if (s->info->model == HI1339 &&
++		    CCI_REG_WIDTH_BYTES(t->regs[i].reg) == 1 &&
++		    !t->regs[i].delay_us) {
++			u32 base = CCI_REG_ADDR(t->regs[i].reg);
++			if (base >= 0x2000 && base < 0x4000) {
++				u8 buf[8];
++				unsigned int n = 0;
++
++				while (i + n < t->count && n < sizeof(buf) &&
++				       CCI_REG_WIDTH_BYTES(t->regs[i + n].reg) == 1 &&
++				       CCI_REG_ADDR(t->regs[i + n].reg) == base + n &&
++				       !t->regs[i + n].delay_us) {
++					buf[n] = t->regs[i + n].value;
++					n++;
++				}
++				if (n > 1) {
++					ret = regmap_bulk_write(s->regmap, base,
++								buf, n);
++					if (ret)
++						return ret;
++					i += n;
++					continue;
++				}
++			}
++		}
++
+ 		ret = cci_write(s->regmap, t->regs[i].reg, t->regs[i].value,
+ 				NULL);
+ 		if (ret)
+ 			return ret;
+ 		if (t->regs[i].delay_us)
+ 			fsleep(t->regs[i].delay_us);
++		i++;
+ 	}
+ 	return 0;
+ }
+@@ -170,6 +207,7 @@ static int sensor_power_off(struct device *dev)
+ {
+ 	struct asphalt_sensor *s = to_sensor(dev_get_drvdata(dev));
+ 	int i;
++	s->regs_loaded = false;
+ 	gpiod_set_value_cansleep(s->reset, 1);
+ 	fsleep(1000);
+ 	clk_disable_unprepare(s->clock);
+@@ -213,7 +251,8 @@ static int sensor_set_ctrl(struct v4l2_ctrl *ctrl)
+ 		break;
+ 	case V4L2_CID_ANALOGUE_GAIN:
+ 		if (p->model == HI1339)
+-			cci_write(s->regmap, CCI_REG16(0x0212), v, &ret);
++			cci_write(s->regmap, CCI_REG16(0x0212),
++				  v >= 16 ? v - 16 : 0, &ret);
+ 		else if (p->model == S5K4H7)
+ 			cci_write(s->regmap, CCI_REG16(0x0204), v, &ret);
+ 		else {
+@@ -255,22 +294,28 @@ static int sensor_stream(struct v4l2_subdev *sd, int enable)
+ 	if (!enable) {
+ 		ret = write_table(s, &s->info->stop);
+ 		s->streaming = false;
+-		pm_runtime_put(s->dev);
++		pm_runtime_mark_last_busy(s->dev);
++		pm_runtime_put_autosuspend(s->dev);
+ 		goto unlock;
+ 	}
+ 	ret = pm_runtime_resume_and_get(s->dev);
+ 	if (ret < 0)
+ 		goto unlock;
+-	ret = write_table(s, &s->info->init);
+-	if (!ret)
+-		ret = write_table(s, &s->info->mode);
++	if (!s->regs_loaded) {
++		ret = write_table(s, &s->info->init);
++		if (!ret)
++			ret = write_table(s, &s->info->mode);
++		if (!ret)
++			s->regs_loaded = true;
++	}
+ 	if (!ret)
+ 		ret = __v4l2_ctrl_handler_setup(&s->controls);
+ 	if (!ret)
+ 		ret = write_table(s, &s->info->start);
+ 	if (ret) {
++		s->regs_loaded = false;
+ 		write_table(s, &s->info->stop);
+-		pm_runtime_put(s->dev);
++		pm_runtime_put_sync_suspend(s->dev);
+ 	} else {
+ 		s->streaming = true;
+ 	}
+@@ -451,7 +496,7 @@ static int sensor_probe(struct i2c_client *client)
+ 			  p->vts - p->height);
+ 	v4l2_ctrl_new_std(&s->controls, &sensor_ctrl_ops,
+ 			  V4L2_CID_ANALOGUE_GAIN, p->gain_min, p->gain_max, 1,
+-			  p->gain_min);
++			  min(p->gain_max, p->gain_min * 4));
+ 	ret = v4l2_fwnode_device_parse(dev, &props);
+ 	if (ret)
+ 		goto free_controls;
+@@ -472,15 +517,18 @@ static int sensor_probe(struct i2c_client *client)
+ 	if (ret)
+ 		goto clean_entity;
+ 	pm_runtime_set_active(dev);
++	pm_runtime_set_autosuspend_delay(dev, 15000);
++	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_enable(dev);
+ 	ret = v4l2_async_register_subdev_sensor(&s->sd);
+ 	if (ret)
+ 		goto disable_pm;
+-	pm_runtime_idle(dev);
++	pm_runtime_suspend(dev);
+ 	dev_info(dev, "%s chip %#llx, %ux%u RAW10\n", p->name, id, p->width,
+ 		 p->height);
+ 	return 0;
+ disable_pm:
++	pm_runtime_dont_use_autosuspend(dev);
+ 	pm_runtime_disable(dev);
+ 	v4l2_subdev_cleanup(&s->sd);
+ clean_entity:
+@@ -501,14 +549,18 @@ static void sensor_remove(struct i2c_client *client)
+ 	v4l2_subdev_cleanup(sd);
+ 	media_entity_cleanup(&sd->entity);
+ 	v4l2_ctrl_handler_free(&s->controls);
++	pm_runtime_dont_use_autosuspend(s->dev);
+ 	pm_runtime_disable(s->dev);
+ 	if (!pm_runtime_status_suspended(s->dev))
+ 		sensor_power_off(s->dev);
+ 	pm_runtime_set_suspended(s->dev);
+ 	mutex_destroy(&s->lock);
+ }
+-static const struct dev_pm_ops sensor_pm_ops = { SET_RUNTIME_PM_OPS(
+-	sensor_power_off, sensor_power_on, NULL) };
++static const struct dev_pm_ops sensor_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
++				pm_runtime_force_resume)
++	SET_RUNTIME_PM_OPS(sensor_power_off, sensor_power_on, NULL)
++};
+ static const struct of_device_id sensor_of_match[] = {
+ 	{ .compatible = "hynix,hi1339", .data = &hi1339_info },
+ 	{ .compatible = "samsung,s5k4h7", .data = &s5k4h7_info },
+diff --git a/drivers/media/i2c/dw9768.c b/drivers/media/i2c/dw9768.c
+index d037d3009..9d959972f 100644
+--- a/drivers/media/i2c/dw9768.c
++++ b/drivers/media/i2c/dw9768.c
+@@ -4,6 +4,7 @@
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <media/v4l2-async.h>
+@@ -108,6 +109,10 @@ struct dw9768 {
+ 	u32 aac_timing;
+ 	u32 clock_presc;
+ 	u32 move_delay_us;
++
++	struct mutex power_lock;
++	unsigned int open_count;
++	bool powered;
+ };
+ 
+ static inline struct dw9768 *sd_to_dw9768(struct v4l2_subdev *subdev)
+@@ -356,11 +361,47 @@ static int dw9768_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct dw9768 *dw9768 = container_of(ctrl->handler,
+ 					     struct dw9768, ctrls);
++	struct device *dev = dw9768->sd.dev;
++	bool acquired = false;
++	int ret = 0;
++
++	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
++		return 0;
++
++	mutex_lock(&dw9768->power_lock);
++	if (ctrl->val == 0) {
++		if (dw9768->powered) {
++			ret = dw9768_set_dac(dw9768, 0);
++			if (!ret) {
++				dw9768->powered = false;
++				pm_runtime_mark_last_busy(dev);
++				pm_runtime_put_autosuspend(dev);
++			}
++		}
++		mutex_unlock(&dw9768->power_lock);
++		return ret;
++	}
+ 
+-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+-		return dw9768_set_dac(dw9768, ctrl->val);
++	if (!dw9768->powered) {
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0) {
++			mutex_unlock(&dw9768->power_lock);
++			return ret;
++		}
++		acquired = true;
++	}
+ 
+-	return 0;
++	ret = dw9768_set_dac(dw9768, ctrl->val);
++	if (ret) {
++		if (acquired) {
++			pm_runtime_mark_last_busy(dev);
++			pm_runtime_put_autosuspend(dev);
++		}
++	} else if (acquired) {
++		dw9768->powered = true;
++	}
++	mutex_unlock(&dw9768->power_lock);
++	return ret;
+ }
+ 
+ static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
+@@ -369,12 +410,28 @@ static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
+ 
+ static int dw9768_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+-	return pm_runtime_resume_and_get(sd->dev);
++	struct dw9768 *dw9768 = sd_to_dw9768(sd);
++
++	mutex_lock(&dw9768->power_lock);
++	dw9768->open_count++;
++	mutex_unlock(&dw9768->power_lock);
++
++	return 0;
+ }
+ 
+ static int dw9768_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+-	pm_runtime_put_autosuspend(sd->dev);
++	struct dw9768 *dw9768 = sd_to_dw9768(sd);
++
++	mutex_lock(&dw9768->power_lock);
++	if (dw9768->open_count > 0)
++		dw9768->open_count--;
++	if (dw9768->open_count == 0 && dw9768->powered) {
++		dw9768->powered = false;
++		pm_runtime_mark_last_busy(sd->dev);
++		pm_runtime_put_autosuspend(sd->dev);
++	}
++	mutex_unlock(&dw9768->power_lock);
+ 
+ 	return 0;
+ }
+@@ -400,6 +457,7 @@ static int dw9768_init_controls(struct dw9768 *dw9768)
+ 	if (hdl->error)
+ 		return hdl->error;
+ 
++	dw9768->focus->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+ 	dw9768->sd.ctrl_handler = hdl;
+ 
+ 	return 0;
+@@ -419,6 +477,7 @@ static int dw9768_probe(struct i2c_client *client)
+ 
+ 	/* Initialize subdev */
+ 	v4l2_i2c_subdev_init(&dw9768->sd, client, &dw9768_ops);
++	mutex_init(&dw9768->power_lock);
+ 
+ 	dw9768->aac_mode = DW9768_AAC_MODE_DEFAULT;
+ 	dw9768->aac_timing = DW9768_AAC_TIME_DEFAULT;
+@@ -517,14 +576,18 @@ static void dw9768_remove(struct i2c_client *client)
+ 	struct device *dev = &client->dev;
+ 
+ 	v4l2_async_unregister_subdev(&dw9768->sd);
+-	v4l2_ctrl_handler_free(&dw9768->ctrls);
+-	media_entity_cleanup(&dw9768->sd.entity);
++	mutex_lock(&dw9768->power_lock);
++	if (dw9768->powered) {
++		dw9768->powered = false;
++		pm_runtime_put_sync(dev);
++	}
++	mutex_unlock(&dw9768->power_lock);
+ 	pm_runtime_disable(dev);
+-	if ((is_acpi_node(dev_fwnode(dev)) && acpi_dev_state_d0(dev)) ||
+-	    (is_of_node(dev_fwnode(dev)) && !IS_ENABLED(CONFIG_PM))) {
++	if (!pm_runtime_status_suspended(dev))
+ 		dw9768_runtime_suspend(dev);
+-		pm_runtime_set_suspended(dev);
+-	}
++	pm_runtime_set_suspended(dev);
++	v4l2_ctrl_handler_free(&dw9768->ctrls);
++	media_entity_cleanup(&dw9768->sd.entity);
+ }
+ 
+ static const struct of_device_id dw9768_of_table[] = {

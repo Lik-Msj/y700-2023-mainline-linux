@@ -1,0 +1,8 @@
+0001-arm64-dts-qcom-sm8475-lenovo-asphalt-hardware-parity.patch
+0002-drm-panel-novatek-nt36523-cabc-hbm-144hz-and-offseq.patch
+0003-input-touchscreen-novatek-nt36523n-wake-and-active-stylus.patch
+0004-input-misc-aw86927-hd-haptics-ram-bemf-f0-and-rtp.patch
+0005-media-qcom-iris-hfi-gen2-decode-s2idle-and-vpu20-guard.patch
+0006-media-i2c-asphalt-sensors-and-dw9768-vcm-autofocus.patch
+0007-asoc-cs35l45-factory-cal-wcd-irq-guard-and-sc8280xp.patch
+0008-ufs-clk-deep-sleep-quiesce-fix-and-qcom-battmgr-bypass.patch
