@@ -112,7 +112,9 @@ cd y700-2023-mainline-linux
 - **实时开发进度看板与更新日志**：[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)
 - **深度实测与救砖排障教程**：[25 项硬件实测与排查](https://codecodev.com/guides/y700-ubuntu-hardware/) · [多系统架构与 Fastboot 救砖说明](https://codecodev.com/guides/y700-multiboot/)
 
-如果不希望手动交叉编译内核、拼装桌面环境及手动计算 UFS 分区，基于本内核仓库构建的**网页版可视化自动分区一键刷机工具与开箱即用包**目前正在 [codecodev.com](https://rom.codecodev.com/y700-ubuntu/) 同步推进中。
+- **爱发电主页（支持开发与早鸟首发动态）**：[ifdian.net/a/codecodev](https://ifdian.net/a/codecodev)
+
+如果不希望手动交叉编译内核、拼装桌面环境及手动计算 UFS 分区，基于本内核仓库构建的**网页版可视化自动分区一键刷机工具与开箱即用包**目前正在 [codecodev.com](https://rom.codecodev.com/y700-ubuntu/) 同步推进中，后续早鸟首发与项目赞助支持可通过 [爱发电](https://ifdian.net/a/codecodev) 获取。
 
 ---
 

@@ -112,7 +112,9 @@ This repository provides the open-source kernel, device tree, and upstream users
 - **Live Development Progress, Benchmarks & Changelog**: [codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/) ([中文版](https://rom.codecodev.com/y700-ubuntu/))
 - **Hardware Bring-Up & Multi-Boot Recovery Guides**: [Hardware Deep-Dive](https://codecodev.com/en/guides/y700-ubuntu-hardware/) · [Multi-Boot & Unbrick Guide](https://codecodev.com/en/guides/y700-multiboot/)
 
-If you prefer not to cross-compile the kernel, assemble a desktop rootfs, and manually repartition UFS, a turnkey package and visual WebUSB auto-partition flasher (built directly from this kernel tree) are in active development on [codecodev.com](https://codecodev.com/en/y700-ubuntu/).
+- **Sponsor & Early-Bird Flasher Updates (Afdian)**: [ifdian.net/a/codecodev](https://ifdian.net/a/codecodev)
+
+If you prefer not to cross-compile the kernel, assemble a desktop rootfs, and manually repartition UFS, a turnkey package and visual WebUSB auto-partition flasher (built directly from this kernel tree) are in active development on [codecodev.com](https://codecodev.com/en/y700-ubuntu/) with early-bird access and ongoing project sponsorship on [Afdian](https://ifdian.net/a/codecodev).
 
 ---
 
