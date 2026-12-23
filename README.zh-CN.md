@@ -65,9 +65,14 @@
 ├── scripts/
 │   ├── apply-patches.sh            # 校验并按序合入全部内核补丁
 │   └── build-kernel.sh             # 可复现 ARM64 内核、DTB 与模块交叉编译脚本
-└── docs/
-    ├── HARDWARE-STATUS.md          # 完整硬件状态与已知硅片边界
-    └── BENCHMARKS.md               # y700-bench 实测基准数据
+├── docs/
+│   ├── HARDWARE-STATUS.md          # 完整硬件状态与已知硅片边界
+│   ├── BENCHMARKS.md               # y700-bench 实测基准数据
+│   ├── MANUAL-INSTALL.zh-CN.md     # 从源码手工搭建与启动指南（简体中文）
+│   └── MANUAL-INSTALL.md           # Manual DIY bring-up guide (English)
+├── LICENSE                         # Linux 内核 GPL-2.0 协议
+├── LICENSING.zh-CN.md              # 开源许可、归属与商业/防倒卖说明
+└── LICENSING.md                    # Open-source & commercial policy (English)
 ```
 
 ---
@@ -96,13 +101,9 @@ cd y700-2023-mainline-linux
 - `out/modules/lib/modules/<kernelrelease>/`：已裁剪内核模块
 - `out/SHA256SUMS.txt`：产物校验文件
 
-### 2. 手动搭建完整可启动系统还需要做的步骤
+### 2. 从源码手工组装完整可启动系统（DIY 指南）
 
-本仓库仅包含开源内核、设备树与上游用户态补丁。若自行组装完整双系统桌面，还需手动完成：
-
-1. **从自己平板本地提取原厂闭源固件**：Wi-Fi（`ath11k`）、蓝牙（`qca`）、Hexagon DSP（`slpi`/`adsp`/`cdsp`）、CS35L45 功放固件与本机 `persist` 扬声器出厂校准、AW86927 马达波形均属厂商专有文件，**本仓库不提供二次分发**。
-2. **构建 ARM64 桌面根文件系统与用户态补丁**：将 `patches/userspace/` 合入 PipeWire、`iio-sensor-proxy`、`audioreach-topology`、`libcamera`，并配置 ALSA UCM2 与 Wayland 桌面。
-3. **调整 UFS 分区与合成引导镜像**：提前备份整盘主/备 GPT 及原机 `boot_a`/`boot_b`/`vendor_boot`/`vbmeta`；重划 FBE 加密的 `userdata`（`sda15`）并创建 `PARTLABEL=ubuntu`（`sda16`）；按联想 ABL 体积限制（`boot` ≤ 48.9 MiB）打包 Android Boot Header v4 镜像。
+本仓库仅包含开源内核、设备树与上游用户态补丁。如果你具备 Linux 折腾经验，想完全从零复现——包括从本机分区提取原厂闭源固件的精确 `/lib/firmware/` 路径清单、ARM64 Ubuntu 26.04 `debootstrap` 建根、`patches/userspace/` 补丁合入、UFS `PARTLABEL=ubuntu` 划分、Android Boot Header v4 `mkbootimg` 打包（≤ 48.9 MiB 限制）以及 `fastboot boot` 零写入试启与救砖命令——请阅读完整步骤文档：**[docs/MANUAL-INSTALL.zh-CN.md](docs/MANUAL-INSTALL.zh-CN.md)**（[English](docs/MANUAL-INSTALL.md)）。
 
 ---
 
@@ -120,6 +121,7 @@ cd y700-2023-mainline-linux
 
 ## 致谢与协议
 
-- 本仓库内核补丁与设备树采用 **GPL-2.0** 协议（见 [LICENSE](LICENSE)）；配套用户态补丁遵循各自上游开源协议（见 [patches/userspace/README.md](patches/userspace/README.md)）。
+- 本仓库内核补丁、设备树与构建脚本采用 **GPL-2.0** 协议（见 [LICENSE](LICENSE)）；配套用户态补丁遵循各自上游开源协议（见 [patches/userspace/README.md](patches/userspace/README.md)）。
+- 完整组件许可归属、厂商闭源固件边界，以及另行发布的独立配套工具与成品包的**商业与防倒卖授权条款**，请见 **[LICENSING.zh-CN.md](LICENSING.zh-CN.md)**（[English](LICENSING.md)）。
 - 致谢上游社区：[`alghiffaryfa19/asphalt-mainline`](https://github.com/alghiffaryfa19/asphalt-mainline)、`linux-msm` 高通主线维护者、Linaro `audioreach-topology`、`libcamera`、`PipeWire` 与 `iio-sensor-proxy`。
 - 本项目为个人独立技术研究，与联想、高通等厂商无官方关联。

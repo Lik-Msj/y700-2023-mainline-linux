@@ -65,9 +65,14 @@ Verified on physical `TB320FC` hardware running Linux `7.3.0-rc3` + Ubuntu 26.04
 ├── scripts/
 │   ├── apply-patches.sh            # Validates and applies patches/kernel/series
 │   └── build-kernel.sh             # Reproducible ARM64 Image, DTB, and modules build script
-└── docs/
-    ├── HARDWARE-STATUS.md          # Complete hardware matrix & silicon boundaries
-    └── BENCHMARKS.md               # Verified y700-bench performance & power data
+├── docs/
+│   ├── HARDWARE-STATUS.md          # Complete hardware matrix & silicon boundaries
+│   ├── BENCHMARKS.md               # Verified y700-bench performance & power data
+│   ├── MANUAL-INSTALL.md           # Step-by-step DIY bring-up guide (English)
+│   └── MANUAL-INSTALL.zh-CN.md     # Step-by-step DIY bring-up guide (简体中文)
+├── LICENSE                         # Linux kernel GPL-2.0 license
+├── LICENSING.md                    # Open-source scope & commercial/anti-resale policy
+└── LICENSING.zh-CN.md              # 开源许可与商业/防倒卖说明
 ```
 
 ---
@@ -96,13 +101,9 @@ Build outputs:
 - `out/modules/lib/modules/<kernelrelease>/` — stripped loadable kernel modules
 - `out/SHA256SUMS.txt` — artifact checksums
 
-### 2. Building a Complete Bootable OS (DIY Requirements)
+### 2. Building a Complete Bootable OS (DIY Guide)
 
-This repository provides the open-source kernel, device tree, and upstream userspace patches only. Bringing up a full dual-boot desktop OS manually also requires:
-
-1. **Extracting proprietary vendor firmware from your own tablet**: Wi-Fi (`ath11k`), Bluetooth (`qca`), Hexagon DSP (`slpi`/`adsp`/`cdsp`), CS35L45 DSP firmware & per-device `persist` speaker calibration, and AW86927 SRAM waveforms are copyrighted vendor files and are **not** included here.
-2. **Preparing an ARM64 Linux rootfs & companion packages**: Applying `patches/userspace/` to PipeWire, `iio-sensor-proxy`, `audioreach-topology`, and `libcamera`, plus configuring ALSA UCM2 and Wayland desktop components.
-3. **Partitioning UFS & synthesizing boot images**: Backing up your tablet's primary/backup GPT, `boot_a`, `boot_b`, `vendor_boot`, and `vbmeta`; resizing FBE-encrypted `userdata` (`sda15`) to create `PARTLABEL=ubuntu` (`sda16`); and packing Android Boot Header v4 images within Lenovo ABL size limits (`boot` ≤ 48.9 MiB).
+This repository provides the open-source kernel, device tree, and upstream userspace patches only. For full step-by-step instructions—including exact `/lib/firmware/` extraction paths from your own tablet, ARM64 Ubuntu 26.04 `debootstrap` setup, applying `patches/userspace/`, UFS `PARTLABEL=ubuntu` partitioning, Android Boot Header v4 `mkbootimg` packing (`≤ 48.9 MiB`), and non-destructive `fastboot boot` testing—see **[docs/MANUAL-INSTALL.md](docs/MANUAL-INSTALL.md)** ([中文版](docs/MANUAL-INSTALL.zh-CN.md)).
 
 ---
 
@@ -120,6 +121,7 @@ If you prefer not to cross-compile the kernel, assemble a desktop rootfs, and ma
 
 ## Credits & License
 
-- Kernel patches and device tree are licensed under **GPL-2.0** (see [LICENSE](LICENSE)). Companion userspace patches follow their respective upstream licenses (see [patches/userspace/README.md](patches/userspace/README.md)).
+- Kernel patches, device tree, and build scripts are licensed under **GPL-2.0** (see [LICENSE](LICENSE)). Companion userspace patches follow their respective upstream licenses (see [patches/userspace/README.md](patches/userspace/README.md)).
+- For full component attribution, vendor firmware boundaries, and the commercial / anti-resale policy covering separately published companion tooling and turnkey distributions, see **[LICENSING.md](LICENSING.md)** ([中文版](LICENSING.zh-CN.md)).
 - Upstream gratitude: [`alghiffaryfa19/asphalt-mainline`](https://github.com/alghiffaryfa19/asphalt-mainline), the `linux-msm` / Qualcomm mainline community, Linaro `audioreach-topology`, `libcamera`, `PipeWire`, and `iio-sensor-proxy`.
 - Independent community project; not affiliated with Lenovo or Qualcomm.
