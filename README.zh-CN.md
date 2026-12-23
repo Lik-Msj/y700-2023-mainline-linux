@@ -7,7 +7,7 @@
 [![Hardware Checks](https://img.shields.io/badge/实机自检-25%2F25%20全部通过-2ea043.svg)](docs/HARDWARE-STATUS.md)
 [![License](https://img.shields.io/badge/License-GPL--2.0-orange.svg)](LICENSE)
 
-本仓库包含**联想拯救者 Y700 二代（2023 款）**（`TB320FC` / 代号 `asphalt` / 骁龙 8+ Gen 1 `SM8475`）的主线 Linux `7.3` 设备树（DTS）、硬件驱动补丁集、内核配置片段、上游用户态配套补丁及可复现交叉编译脚本。
+本仓库包含**联想拯救者 Y700 二代（2023 款）**（`TB320FC` / 代号 `asphalt` / 骁龙 8+ Gen 1 `SM8475`）的主线 Linux `7.3` 设备树（DTS）、8 组硬件驱动子系统补丁、内核配置片段、5 组上游用户态配套补丁、底层调优笔记及可复现交叉编译脚本。
 
 由 [codecodev.com](https://rom.codecodev.com/y700-ubuntu/) 独立维护。
 
@@ -15,15 +15,65 @@
   <img src="assets/zh/hero-desktop.jpg" alt="联想拯救者 Y700 二代运行主线 Linux 7.3 与 Ubuntu 26.04.1 LTS" width="960">
 </p>
 
+---
+
+## 内核之外：大量系统级深度定制与实机演示
+
+本仓库完整开源**底层主线内核、设备树与上游补丁**，适合有 Linux 开发经验的用户按 [手工构建指南](docs/MANUAL-INSTALL.zh-CN.md) 从源码复现。
+
+在此基础之上，我们还围绕 Y700 二代的日常使用、PC 游戏与平板触控交互做了**大量整机级深度定制**。如果你想了解完整定制细节、观看 6 支无加速真机内录视频，或关注后续开箱即用方案与网页可视化一键刷机工具，欢迎直接前往官网 **[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)** 了解：
+
+| 维度 | 本 GitHub 仓库（开源底座） | [codecodev.com](https://rom.codecodev.com/y700-ubuntu/)（整机深度定制体验） |
+|---|---|---|
+| **内核与硬件驱动** | 完整 `sm8475-lenovo-asphalt.dts`、8 组内核补丁、5 组上游用户态补丁与构建脚本 | 基于同一套开源内核构建，持续同步实测数据、排障手册与硬件边界记录 |
+| **硬件控制与桌面交互** | 底层 sysfs / DPU / PMIC / DSP 接口与 [底层调优笔记](docs/TUNING-NOTES.zh-CN.md) | 原生 GTK4 硬件控制中心（`y700-control`）、GNOME 50 定制快捷磁贴（60/120/144 Hz 切刷、0 mA 硬件旁路、DPU 硬件色彩、CS35L45A 声学调音与双 X 轴马达校准）、144 Hz 防闪屏集成 |
+| **PC 游戏与图形栈** | Adreno 730 Turnip 驱动与基础环境说明 | 预调优 ARM64 Steam + FEX-Emu 原生 Turnip Vulkan Thunking、大核调度与定制放大字号 10 Hz SteamOS 性能浮窗（《只狼》实机 `35–42 FPS`） |
+| **平板输入与原生应用** | 标准桌面基础环境 DIY 步骤 | 定制毛玻璃软键盘 + 零转译原生 ARM64 微信输入法（小鹤双拼与语音）、原生三摄触控相机（`y700-camera`）、Waydroid 安卓容器与完整 ARM64 开发栈 |
+| **多系统启动与安装** | 手工分区与 `fastboot` 引导文档 | 独立多系统引导器 `CodeBoot`、免费浏览器 [WebUSB 刷前体检](https://tool.codecodev.com/adb/#preflight)，以及推进中的网页可视化自动分区一键刷机工具 |
+
+### 真机实录画面（点击前往官网观看 6 支完整视频）
+
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/zh/control-center.jpg" alt="144Hz 刷新率、性能调度与 PMIC 硬件旁路控制中心"><br>
-      <sub><b>144 Hz 切刷、性能档位与 PMIC 硬件旁路控制中心</b><br>（<a href="https://rom.codecodev.com/y700-ubuntu/">codecodev.com</a> 开箱即用桌面体验展示）</sub>
+      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
+        <img src="assets/demos/sekiro.jpg" alt="Y700 二代 Ubuntu 运行《只狼》35-42 FPS 实机与 SteamOS 浮窗">
+      </a><br>
+      <sub><b>《只狼》35–42 FPS 实机游玩 · 定制 SteamOS 浮窗</b><br>ARM64 Mesa Turnip Vulkan Thunking + 10 Hz 放大字号 HUD</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/zh/steam-gaming.jpg" alt="Y700 二代运行 Steam 大屏模式"><br>
-      <sub><b>Steam 大屏模式（Adreno 730 Turnip Vulkan 1.4）</b><br>原生 ARM64 Ubuntu 26.04.1 LTS + FEX-Emu</sub>
+      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
+        <img src="assets/demos/4k60-hevc.jpg" alt="Y700 二代 100 Mbps 4K 60fps HEVC 高通 Iris VA-API 硬解">
+      </a><br>
+      <sub><b>4K 60fps 100 Mbps HEVC 零丢帧硬解</b><br>Jellyfin 100 Mbps（峰值 114 Mbps）· <code>HW: vaapi</code> · 144 Hz</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
+        <img src="assets/zh/control-center.jpg" alt="144Hz 刷新率、性能调度与 PMIC 硬件旁路控制中心">
+      </a><br>
+      <sub><b>GNOME 50 快捷磁贴与原生 GTK4 硬件控制中心</b><br>144 Hz 切刷、0 mA PMIC 硬件旁路、DPU 色彩与声学调音</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
+        <img src="assets/demos/vscode-144hz.jpg" alt="VS Code 主线设备树开发与 144Hz 防闪屏实时缩放">
+      </a><br>
+      <sub><b>ARM64 VS Code 设备树开发与 144 Hz 防闪屏</b><br>本机直接编辑 <code>sm8475-lenovo-asphalt.dts</code> 与 144 Hz 零闪拖拽</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
+        <img src="assets/demos/3d-deep-sleep.jpg" alt="Adreno 730 1322 FPS 3D 渲染与 SM8475 深度休眠 AOP 遥测">
+      </a><br>
+      <sub><b>Adreno 730 3D 加速（1,322 FPS）与深度休眠遥测</b><br>实测 <code>s2idle</code> 深度驻留 <code>AOSD/CXSD 82%</code>、待机约 <code>1.3%/h</code></sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
+        <img src="assets/zh/steam-gaming.jpg" alt="Y700 二代运行 Steam 大屏模式">
+      </a><br>
+      <sub><b>Steam 大屏模式与毛玻璃原生微信输入法</b><br><a href="https://rom.codecodev.com/y700-ubuntu/#showcase">前往 codecodev.com 观看全部 6 支原机录屏 →</a></sub>
     </td>
   </tr>
 </table>
@@ -38,8 +88,8 @@
 |---|---|---|
 | 显示屏与触控 | ✅ | 2560×1600 支持 60 / 120 / 144 Hz 实时切换并同步 TDDI 触控、硬件 CABC/HBM、DPU 3×3 硬件色彩矩阵 |
 | 深度休眠（`s2idle`） | ✅ | 短按电源键 `< 7 ms` 亮灭屏；纯电池深睡 `CXSD/AOSD 82.2%` 驻留，折算待机约 `1.3%/小时` |
-| GPU（Adreno 730） | ✅ | Mesa 26.2.4 Turnip Vulkan 1.4 / OpenGL ES 3.2（`220–862 MHz`） |
-| 硬件视频解码 | ✅ | 高通 Iris V4L2 M2M + VA-API（`msm`）：1080p60 H.264 `6.98×–7.74×`、4K60 HEVC `5.08×` |
+| GPU（Adreno 730） | ✅ | Mesa 26.2.4 Turnip Vulkan 1.4 / OpenGL ES 3.2（`220–862 MHz`，峰值场景 `1,322 FPS`） |
+| 硬件视频解码 | ✅ | 高通 Iris V4L2 M2M + VA-API（`msm`）：100 Mbps（峰值 114 Mbps）4K60 HEVC 实机 `0` 解码丢帧（无头 `107 fps / 1.79×`），1080p60 H.264 `6.98×–7.74×` |
 | 硬件视频编码 | ❌ | 实机验证 VPU20 Gen2 编码受 TrustZone 安全 SMMU 上下文限制，内核已安全关闭（录屏改用多核 `x264enc`） |
 | 双扬声器与 DP 音频 | ✅ | 双 CS35L45A 跨休眠持久化 `persist` 出厂校准、WCD938x 麦克风（`1033×` SNR）、USB-C DisplayPort 硬件音频 |
 | 双 X 轴 HD 马达 | ✅ | 双 AW86927 原厂 8V 自动刹车 SRAM 波形、BEMF F0 谐振自校准与 24 kHz 立体声 PCM RTP |
@@ -56,7 +106,9 @@
 ```text
 ├── arch/arm64/boot/dts/qcom/
 │   └── sm8475-lenovo-asphalt.dts   # 最终设备树源码，方便在线直接查阅
-├── assets/                         # 真机内录套壳展示图（zh/ 与 en/）
+├── assets/
+│   ├── zh/ & en/                   # 中英文真机套壳展示图
+│   └── demos/                      # 真机实录演示缩略图（完整视频见官网）
 ├── configs/
 │   └── y700-asphalt.fragment       # 基于上游 sm8475.config 的内核配置增量
 ├── patches/
@@ -68,6 +120,8 @@
 ├── docs/
 │   ├── HARDWARE-STATUS.md          # 完整硬件状态与已知硅片边界
 │   ├── BENCHMARKS.md               # y700-bench 实测基准数据
+│   ├── TUNING-NOTES.zh-CN.md       # 4K60 硬解 / 144Hz 防闪屏 / FEX Turnip / 深睡调优笔记（中文）
+│   ├── TUNING-NOTES.md             # Desktop, media & gaming tuning notes (English)
 │   ├── MANUAL-INSTALL.zh-CN.md     # 从源码手工搭建与启动指南（简体中文）
 │   └── MANUAL-INSTALL.md           # Manual DIY bring-up guide (English)
 ├── LICENSE                         # Linux 内核 GPL-2.0 协议
@@ -103,19 +157,18 @@ cd y700-2023-mainline-linux
 
 ### 2. 从源码手工组装完整可启动系统（DIY 指南）
 
-本仓库仅包含开源内核、设备树与上游用户态补丁。如果你具备 Linux 折腾经验，想完全从零复现——包括从本机分区提取原厂闭源固件的精确 `/lib/firmware/` 路径清单、ARM64 Ubuntu 26.04 `debootstrap` 建根、`patches/userspace/` 补丁合入、UFS `PARTLABEL=ubuntu` 划分、Android Boot Header v4 `mkbootimg` 打包（≤ 48.9 MiB 限制）以及 `fastboot boot` 零写入试启与救砖命令——请阅读完整步骤文档：**[docs/MANUAL-INSTALL.zh-CN.md](docs/MANUAL-INSTALL.zh-CN.md)**（[English](docs/MANUAL-INSTALL.md)）。
+本仓库仅包含开源内核、设备树与上游用户态补丁。如果你具备 Linux 折腾经验，想完全从零复现——包括从本机分区提取原厂闭源固件的精确 `/lib/firmware/` 路径清单、ARM64 Ubuntu 26.04 `debootstrap` 建根、`patches/userspace/` 补丁合入、UFS `PARTLABEL=ubuntu` 划分、Android Boot Header v4 `mkbootimg` 打包（≤ 48.9 MiB 限制）以及 `fastboot boot` 零写入试启与救砖命令——请阅读完整步骤文档：**[docs/MANUAL-INSTALL.zh-CN.md](docs/MANUAL-INSTALL.zh-CN.md)**（[English](docs/MANUAL-INSTALL.md)），并可结合 **[docs/TUNING-NOTES.zh-CN.md](docs/TUNING-NOTES.zh-CN.md)** 配置 4K60 硬解与高刷桌面参数。
 
 ---
 
-## 配套工具、开发进度与教程
+## 官网、配套工具与开发进度
 
+- **完整定制介绍、6 支实机录屏与开发看板**：[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)
 - **免费浏览器 WebUSB 刷前体检**（纯本地只读核验真机型号、BL 锁态、A/B 槽位与电量阈值）：[tool.codecodev.com/adb/#preflight](https://tool.codecodev.com/adb/#preflight)
-- **实时开发进度看板与更新日志**：[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)
 - **深度实测与救砖排障教程**：[25 项硬件实测与排查](https://codecodev.com/guides/y700-ubuntu-hardware/) · [多系统架构与 Fastboot 救砖说明](https://codecodev.com/guides/y700-multiboot/)
-
 - **爱发电主页（支持开发与早鸟首发动态）**：[ifdian.net/a/codecodev](https://ifdian.net/a/codecodev)
 
-如果不希望手动交叉编译内核、拼装桌面环境及手动计算 UFS 分区，基于本内核仓库构建的**网页版可视化自动分区一键刷机工具与开箱即用包**目前正在 [codecodev.com](https://rom.codecodev.com/y700-ubuntu/) 同步推进中，后续早鸟首发与项目赞助支持可通过 [爱发电](https://ifdian.net/a/codecodev) 获取。
+如果不希望自行交叉编译内核、拼装桌面环境并手动计算 UFS 分区，欢迎前往 [codecodev.com](https://rom.codecodev.com/y700-ubuntu/) 了解完整定制版的功能演示、更新日志，以及正在收尾的独立多系统启动器与网页版可视化自动分区一键刷机工具。
 
 ---
 

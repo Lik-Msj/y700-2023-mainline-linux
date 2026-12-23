@@ -1,0 +1,69 @@
+# 桌面、影音与游戏底层调优笔记（SM8475 / Adreno 730）
+
+[English](TUNING-NOTES.md) | 简体中文
+
+本文整理了几项在**联想拯救者 Y700 二代（`TB320FC`）**真机（Linux `7.3.0-rc3` + Ubuntu 26.04.1 LTS ARM64 GNOME 50.1 Wayland + Mesa `26.2.4` Turnip）上实测验证的底层运行参数与踩坑记录，供按 [MANUAL-INSTALL.zh-CN.md](MANUAL-INSTALL.zh-CN.md) 自行折腾的开发者参考。
+
+---
+
+## 1. 100 Mbps 4K 60fps HEVC 零丢帧硬解（`mpv` + Iris VA-API）
+
+合入 `patches/kernel/0005`（启用 `dma-coherent` 并路由至 `mc_virt SLAVE_EBI1`）后，高通 Iris VPU20 在高码率 4K60 H.265/HEVC 上拥有充足的硬件余量：使用 Jellyfin 官方 100 Mbps 测试片执行无头 `ffmpeg -hwaccel vaapi` 基准，8-bit Main 可达 `107 fps（1.79×）`，10-bit Main 10 可达 `103 fps（1.72×）`。
+
+要在 144 Hz Wayland 桌面下实现无卡顿、零解码丢帧的实机播放，建议在 `/etc/mpv/mpv.conf` 中使用 Vulkan 渲染与 `rgba8` 帧缓冲配置：
+
+```ini
+# SM8475 高通 Iris VA-API + Adreno 730 Wayland Vulkan 零丢帧配置
+profile=fast
+vo=gpu
+gpu-api=vulkan
+fbo-format=rgba8
+hwdec=vaapi
+```
+
+**实机实测结果**（`Jellyfin_4K60_HEVC_100M.mp4`，3840×2160 @ 60 fps，均码 99.9 Mbps / 峰值 114.3 Mbps，8-bit `nv12`，`waylandvk` 143.999 Hz）：
+- `HW: vaapi` 全程生效；
+- `Dropped Frames: 0 (decoder)`（稳态输出零丢帧）；
+- 单帧 GPU 渲染耗时约 `1.27 ms`（重绘 `0.50 ms`）。
+
+> [!WARNING]
+> **10-bit `p010` DMABUF 导入注意事项**：虽然无头 VA-API 可稳定以 `103 fps` 硬解 10-bit `Main 10` 片源，但在亮屏状态下直接将 10-bit `vaapi[p010]` 零拷贝 DMABUF 导入 Mesa Turnip Vulkan 目前可能触发 SM8475 SMMU/GPU 复位（与 `P010`/`TP10` modifier 协商相关）。在桌面直接播放 10-bit HEVC 片源时，建议显式使用 `--hwdec=vaapi-copy` 规避，待上游 Turnip 完善支持后再切回零拷贝。
+
+---
+
+## 2. 144 Hz Wayland 下 GTK4 / 窗口缩放防闪屏（`TU_DEBUG=flushall`）
+
+在 Adreno 730 搭配 Mesa `26.2.x` Turnip 运行 144 Hz Wayland 桌面时，快速拖拽缩放 GTK4 或 Electron 窗口（如 GNOME 设置、VS Code）偶发文字截断或局部条纹闪烁，成因与高刷动态尺寸变更时的 Tile 缓存异步刷新有关。
+
+在桌面会话环境中启用 `TU_DEBUG=flushall` 即可消除窗口缩放与文字闪烁。若追求全屏 3D/PC 游戏的极限 Vulkan 帧率，建议仅对桌面合成器与日常桌面应用开启，游戏进程中取消该变量。
+
+---
+
+## 3. ARM64 Steam 与 FEX-Emu 原生 Turnip Vulkan Thunking
+
+在 ARM64 Linux 平板上通过 `FEX-Emu` 运行 Steam（`SteamLinuxRuntime_4` + Proton）Windows x86_64 游戏时：
+
+- **启用 Vulkan Thunking 直通宿主机 ARM64 Mesa Turnip**：避免在 x86 转译层内部再做图形驱动转译，将 Vulkan 调用直接转发给宿主机原生 ARM64 Mesa `26.2.4` Turnip，大幅降低 CPU 开销；
+- **搭配 PMIC 硬件旁路供电**：通过 `qcom_battmgr` 开启 `inhibit-charge`（电池净电流 `0 mA`），长时间高负载游戏时电池温度可稳定在约 `28 °C`，减少整机积热导致的 SM8475 大核降频；
+- **实机参考**：《只狼：影逝二度》在物理 `TB320FC` 真机上可稳定运行在 `35–42 FPS`。
+
+---
+
+## 4. `s2idle` 深度休眠与 Wi-Fi 6E `ath11k` 核验
+
+### 验证 SM8475 AOP 真深睡
+
+拔掉 USB 后静置息屏 60–300 秒，读取 `/sys/kernel/debug/qcom_stats/soc_sleep_stats` 与 `subsystem_sleep_stats`：
+
+- 合入 `patches/kernel/0008` 后的纯电池实测驻留参考：**`AOSD ≥ 80%`**、**`CXSD ≥ 80%`**、**`DDR LPM ≥ 80%`**、**`APSS ≥ 95%`**（折算待机约 `1.3%/小时`，短按电源键亮屏 `< 7 ms`）。
+- 若 `CXSD`/`AOSD` 长期为 `0%`，优先排查是否仍插着 USB 数据线、外设或存在未释放的音频/摄像头流。
+
+### 消除 WCN6855（`ath11k_pci`）PCIe 可纠正告警
+
+板载 WCN6855 Wi-Fi 6E 网卡在启用激进 PCIe L1 子状态时易在 `dmesg` 刷出 AER Correctable 告警。为 `ath11k_pci` 设备关闭 `L1.1`/`L1.2` 子状态（保留常规 L0s/L1）即可彻底消除日志告警，同时不影响 `s2idle` 深度休眠与无线吞吐（实测 `869 Mbps` 下行、`0` 重传）。
+
+---
+
+## 想了解完整的整机定制方案？
+
+本文记录的是面向 DIY 编译者的底层调优参考。若想了解我们在整机桌面交互、原生 GTK4 硬件控制中心、GNOME 50 快捷磁贴、磨砂软键盘与原生 ARM64 微信输入法、触控三摄相机、放大字号 SteamOS 性能浮窗等方面的完整定制内容，并观看 6 支真机录屏演示，欢迎访问 **[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)**。
