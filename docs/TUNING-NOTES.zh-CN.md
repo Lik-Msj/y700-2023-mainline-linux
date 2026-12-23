@@ -82,6 +82,14 @@ Chromium / Brave 复用预导出的 `NativePixmap` 缓冲池，会在 `libva-v4l
 
 ---
 
+## 6. 短边 USB 2.0 开关（`TLMM GPIO 88`）与小鸡 G8 免搭电直连修复
+
+联想原厂 `ucsi_glink.ko` 将共享 DWC3 的双口 USB 2.0 `D+/D-` 切换开关 `TLMM GPIO 88`（`0 = 长边 C1`，`1 = 短边 C2`）硬编码在驱动内且未写入 DTS，并配套了 `eusb2_repeater@4f` 的 C1/C2 两组均衡参数；同时，签名版 ADSP 固件 `adsp.b14` 在驱动短边南芯 `SC2150` 时存在 `VCONN` 时序缺陷，导致冷启动呈现 `CC1=Ra, CC2=Rd` 的直通充电手柄（如盖世小鸡 G8）在开启 5V 后 `2.5 ms` 即掉线循环。
+
+完整硬件引脚图、ADSP ULOG 实机抓包、`adsp.b14` 反汇编证据以及零误伤的 `TLMM GPIO 28/29` 纯软件接管机制（支持短边裸夹 G8 与长边 `0 mA` 旁路供电并发），请阅读专项技术文档：**[SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md](SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md)**。
+
+---
+
 ## 想了解完整的整机定制方案？
 
 本文记录的是面向 DIY 编译者的底层调优参考。若想了解我们在整机桌面交互、原生 GTK4 硬件控制中心、GNOME 50 快捷磁贴、磨砂软键盘与原生 ARM64 微信输入法、触控三摄相机、放大字号 SteamOS 性能浮窗等方面的完整定制内容，并观看 6 支真机录屏演示，欢迎访问 **[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)**。

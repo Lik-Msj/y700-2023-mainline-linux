@@ -26,7 +26,7 @@
 | 维度 | 本 GitHub 仓库（开源底座） | [codecodev.com](https://rom.codecodev.com/y700-ubuntu/)（整机深度定制体验） |
 |---|---|---|
 | **内核与硬件驱动** | 完整 `sm8475-lenovo-asphalt.dts`、11 组内核补丁（含 Adreno 730 UBWC 与 GMU HFI/死锁修复）、6 组上游用户态补丁（含浏览器 8K30 VA-API 提速）与构建脚本 | 基于同一套开源内核构建，持续同步实测数据、排障手册与硬件边界记录 |
-| **硬件控制与桌面交互** | 底层 sysfs / DPU / PMIC / DSP 接口与 [底层调优笔记](docs/TUNING-NOTES.zh-CN.md) | 原生 GTK4 硬件控制中心（`y700-control`）、GNOME 50 定制快捷磁贴（60/120/144 Hz 切刷、0 mA 硬件旁路、DPU 硬件色彩、CS35L45A 声学调音与双 X 轴马达校准）、144 Hz 防闪屏集成 |
+| **硬件控制与桌面交互** | 底层 sysfs / DPU / PMIC / DSP 接口、[短边 USB-C 与小鸡 G8 免搭电逆向详解](docs/SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md) 与 [底层调优笔记](docs/TUNING-NOTES.zh-CN.md) | 原生 GTK4 硬件控制中心（`y700-control`）、GNOME 50 定制快捷磁贴（60/120/144 Hz 切刷、0 mA 硬件旁路、DPU 硬件色彩、CS35L45A 声学调音与双 X 轴马达校准）、144 Hz 防闪屏，以及**短边 USB 2.0 自动切换（`GPIO 88`）+ 小鸡 G8 免搭电裸夹直连** |
 | **PC 游戏与图形栈** | Adreno 730 Turnip 驱动与基础环境说明 | 预调优 ARM64 Steam + FEX-Emu 原生 Turnip Vulkan Thunking、大核调度与定制放大字号 10 Hz SteamOS 性能浮窗（《只狼》实机 `35–42 FPS`） |
 | **平板输入与原生应用** | 标准桌面基础环境 DIY 步骤 | 定制毛玻璃软键盘 + 零转译原生 ARM64 微信输入法（小鹤双拼与语音）、原生三摄触控相机（`y700-camera`）、Waydroid 安卓容器与完整 ARM64 开发栈 |
 | **多系统启动与安装** | 手工分区与 `fastboot` 引导文档 | 独立多系统引导器 `CodeBoot`、免费浏览器 [WebUSB 刷前体检](https://tool.codecodev.com/adb/#preflight)，以及推进中的网页可视化自动分区一键刷机工具 |
@@ -94,7 +94,7 @@
 | 双扬声器与 DP 音频 | ✅ | 双 CS35L45A 跨休眠持久化 `persist` 出厂校准、WCD938x 麦克风（`1033×` SNR）、USB-C DisplayPort 硬件音频 |
 | 双 X 轴 HD 马达 | ✅ | 双 AW86927 原厂 8V 自动刹车 SRAM 波形、BEMF F0 谐振自校准与 24 kHz 立体声 PCM RTP |
 | 三摄像头与对焦 | ✅ | 13MP / 8MP / 2MP 全 30 fps（`libcamera` GPU SoftISP 调色）、`0.21–0.26 s` 热切镜、GT9768 VCM 对焦与 V4L2 闪光灯 |
-| 供电与双 USB-C | ✅ | 短边 PD PPS 电荷泵净充 `+24.1 W` 与 `0 mA` PMIC 硬件旁路；长边 10 Gbps 扩展坞 + DisplayPort 外接屏 |
+| 供电与双 USB-C | ✅ | 短边 PD PPS 电荷泵净充 `+24.1 W`、`0 mA` PMIC 硬件旁路、**短边 480M USB 2.0（`TLMM GPIO 88`）+ 小鸡 G8 免搭电直连**（[技术详解](docs/SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md)）；长边 10 Gbps 扩展坞 + DisplayPort 外接屏 |
 | 存储与内存总线 | ✅ | UFS 3.1（顺序 `1,889 / 1,280 MB/s`、自动 WriteBooster、调频死锁修复）+ 双路 `qcom-bwmon` 动态调频 |
 | 无线网络与传感器 | ✅ | Wi-Fi 6E `869 Mbps`、蓝牙 5.3、5 项 SLPI 传感器（500 ms 防抖旋转）、霍尔翻盖、8 路板级热区与硬件 TRNG |
 | 主动式手写笔（`NT36523N`） | 🟡 | 驱动已编写（`0x7b 0x01` 激活、4096 级压感、±60° 倾角、悬停、双侧键），待拿到实体笔实测验收 |
@@ -120,6 +120,8 @@
 ├── docs/
 │   ├── HARDWARE-STATUS.md          # 完整硬件状态与已知硅片边界
 │   ├── BENCHMARKS.md               # y700-bench 实测基准数据
+│   ├── SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md  # 短边 GPIO 88 数据开关与小鸡 G8 免搭电根治详解（中文）
+│   ├── SHORT-EDGE-USB-AND-G8-FIX.md        # Short-edge GPIO 88 mux & SC2150/GameSir G8 fix (EN)
 │   ├── TUNING-NOTES.zh-CN.md       # 4K60 硬解 / 144Hz 防闪屏 / FEX Turnip / 深睡调优笔记（中文）
 │   ├── TUNING-NOTES.md             # Desktop, media & gaming tuning notes (English)
 │   ├── MANUAL-INSTALL.zh-CN.md     # 从源码手工搭建与启动指南（简体中文）
@@ -165,7 +167,7 @@ cd y700-2023-mainline-linux
 
 - **完整定制介绍、6 支实机录屏与开发看板**：[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)
 - **免费浏览器 WebUSB 刷前体检**（纯本地只读核验真机型号、BL 锁态、A/B 槽位与电量阈值）：[tool.codecodev.com/adb/#preflight](https://tool.codecodev.com/adb/#preflight)
-- **深度实测与救砖排障教程**：[25 项硬件实测与排查](https://codecodev.com/guides/y700-ubuntu-hardware/) · [多系统架构与 Fastboot 救砖说明](https://codecodev.com/guides/y700-multiboot/)
+- **深度实测、短边修复与救砖教程**：[25 项硬件实测与排查](https://codecodev.com/guides/y700-ubuntu-hardware/) · [短边 USB-C 与小鸡 G8 免搭电直连详解](https://codecodev.com/guides/y700-short-edge-usb-g8/) · [多系统架构与 Fastboot 救砖说明](https://codecodev.com/guides/y700-multiboot/)
 - **爱发电主页（支持开发与早鸟首发动态）**：[ifdian.net/a/codecodev](https://ifdian.net/a/codecodev)
 
 如果不希望自行交叉编译内核、拼装桌面环境并手动计算 UFS 分区，欢迎前往 [codecodev.com](https://rom.codecodev.com/y700-ubuntu/) 了解完整定制版的功能演示、更新日志，以及正在收尾的独立多系统启动器与网页版可视化自动分区一键刷机工具。

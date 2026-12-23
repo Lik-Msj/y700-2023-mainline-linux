@@ -82,6 +82,14 @@ The onboard WCN6855 Wi-Fi 6E card can emit periodic PCIe AER correctable warning
 
 ---
 
+## 6. Short-Edge USB 2.0 Mux (`TLMM GPIO 88`) & Jump-Start-Free GameSir G8 Fix
+
+Lenovo's stock Android `ucsi_glink.ko` hardcodes `TLMM GPIO 88` (omitted from DTS) to route shared DWC3 USB 2.0 `D+/D-` between the long-edge (`0 = C1 / port0`) and short-edge (`1 = C2 / port1`) ports, paired with port-specific `eusb2_repeater@4f` tuning registers. In addition, Lenovo's signed `adsp.b14` firmware for the short-edge Southchip `SC2150` TCPC drops CC `2.5 ms` after enabling 5V OTG whenever a cold-start pass-through controller (e.g. GameSir G8 Galileo) presents `CC1=Ra, CC2=Rd` (`VCONN` request).
+
+For the full hardware map, live ADSP ULOG capture, disassembly evidence, and our safe `TLMM GPIO 28/29` fingerprint-triggered software rescue (allowing bare-clamped short-edge GameSir G8 play simultaneously with long-edge `0 mA` bypass charging), see **[SHORT-EDGE-USB-AND-G8-FIX.md](SHORT-EDGE-USB-AND-G8-FIX.md)**.
+
+---
+
 ## Looking for the Complete Tuned Desktop Experience?
 
 These notes cover the open low-level configuration points for DIY builders. For the full customized desktop integration—including the native GTK4 Hardware Control Center, GNOME 50 quick tiles, frosted OSK + native ARM64 input method stack, touch camera app, large-font SteamOS overlay, and 6 on-device video demos—visit **[codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/)**.

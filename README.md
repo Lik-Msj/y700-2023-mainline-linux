@@ -26,7 +26,7 @@ On top of this open-source kernel foundation, we have built **extensive tablet-f
 | Layer | Open-Source Base (This Repository) | Full Customized Experience ([codecodev.com](https://codecodev.com/en/y700-ubuntu/)) |
 |---|---|---|
 | **Kernel & Drivers** | Full `sm8475-lenovo-asphalt.dts`, 11 kernel patches (including Adreno 730 UBWC & GMU HFI/deadlock fixes), 6 upstream userspace patches (incl. 8K30 browser VA-API optimization), and cross-build scripts | Built directly from this open kernel tree with ongoing hardware benchmarks and troubleshooting guides |
-| **Hardware Control & Desktop UX** | Sysfs / DPU / PMIC / DSP interfaces and [low-level tuning notes](docs/TUNING-NOTES.md) | Native GTK4 Hardware Control Center (`y700-control`), custom GNOME 50 Quick Settings tiles (60/120/144 Hz switching, `0 mA` PMIC bypass, DPU color profiles, CS35L45A acoustic EQ, dual X-axis haptic calibration), and 144 Hz anti-flicker desktop integration |
+| **Hardware Control & Desktop UX** | Sysfs / DPU / PMIC / DSP interfaces, [short-edge USB-C & GameSir G8 reverse-engineering notes](docs/SHORT-EDGE-USB-AND-G8-FIX.md), and [low-level tuning notes](docs/TUNING-NOTES.md) | Native GTK4 Hardware Control Center (`y700-control`), custom GNOME 50 Quick Settings tiles (60/120/144 Hz switching, `0 mA` PMIC bypass, DPU color profiles, CS35L45A acoustic EQ, dual X-axis haptic calibration), 144 Hz anti-flicker, and automatic **short-edge USB 2.0 mux (`GPIO 88`) + GameSir G8 jump-start-free auto-rescue** |
 | **PC Gaming & Graphics** | Adreno 730 Turnip baseline and tuning notes | Pre-tuned ARM64 Steam + FEX-Emu native Turnip Vulkan Thunking, big-core scheduling, and custom large-font 10 Hz SteamOS HUD (*Sekiro* sustained `35–42 FPS` on device) |
 | **Touch Input & Native Apps** | Minimal DIY Ubuntu 26.04 bring-up steps | Frosted glass OSK + zero-translation native ARM64 WeType input method (Shuangpin & voice), native GTK4 triple-camera touch app (`y700-camera`), Waydroid container, and ARM64 dev environment |
 | **Multi-Boot & Flashing** | Manual partitioning and `fastboot` bring-up guide | Standalone `CodeBoot` multi-OS launcher, free browser [WebUSB Pre-Flight Check](https://tool.codecodev.com/adb/#preflight), and visual WebUSB auto-partition flasher in active development |
@@ -94,7 +94,7 @@ Verified on physical `TB320FC` hardware running Linux `7.3.0-rc3` + Ubuntu 26.04
 | Audio & DP Audio | ✅ | Dual CS35L45A with persistent `persist` factory calibration, WCD938x mic (`1033×` SNR), USB-C DP audio |
 | Dual X-Axis Haptics | ✅ | Dual AW86927 8V auto-braking SRAM waveforms, BEMF F0 calibration, 24 kHz stereo PCM RTP |
 | Triple Cameras & AF | ✅ | 13MP/8MP/2MP 30 fps (`libcamera` GPU SoftISP AWB/CCM), `0.21–0.26 s` hot switch, GT9768 VCM AF & V4L2 flash |
-| Power & USB-C | ✅ | Short-edge PD PPS (`+24.1 W` net) + `0 mA` PMIC bypass; long-edge 10 Gbps dock + DisplayPort Alt-Mode |
+| Power & USB-C | ✅ | Short-edge PD PPS (`+24.1 W` net), `0 mA` PMIC bypass, **480 Mbps short-edge USB 2.0 (`TLMM GPIO 88`) + jump-start-free GameSir G8 fix** ([deep-dive](docs/SHORT-EDGE-USB-AND-G8-FIX.md)); long-edge 10 Gbps dock + DP Alt-Mode |
 | Storage & Memory Bus | ✅ | UFS 3.1 (`1,889 / 1,280 MB/s`, auto WriteBooster, quiesce fix) + dual `qcom-bwmon` DDR/LLCC scaling |
 | Wi-Fi 6E / BT 5.3 / Sensors | ✅ | `869 Mbps` Wi-Fi 6E, BT 5.3, all 5 SLPI sensors + 500 ms debounced auto-rotate, Hall cover, 8 thermistors, TRNG |
 | Active Stylus (`NT36523N`) | 🟡 | Driver implemented (`0x7b 0x01`, 4096 pressure, ±60° tilt, hover, 2 side buttons); pending physical pen test |
@@ -120,6 +120,8 @@ Verified on physical `TB320FC` hardware running Linux `7.3.0-rc3` + Ubuntu 26.04
 ├── docs/
 │   ├── HARDWARE-STATUS.md          # Complete hardware matrix & silicon boundaries
 │   ├── BENCHMARKS.md               # Verified y700-bench performance & power data
+│   ├── SHORT-EDGE-USB-AND-G8-FIX.md        # Short-edge GPIO 88 mux & SC2150/GameSir G8 fix (EN)
+│   ├── SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md  # 短边 GPIO 88 数据开关与小鸡 G8 免搭电根治详解（中文）
 │   ├── TUNING-NOTES.md             # 4K60 VA-API / 144Hz anti-flicker / FEX Turnip / s2idle notes
 │   ├── TUNING-NOTES.zh-CN.md       # 桌面、影音与游戏底层调优笔记（简体中文）
 │   ├── MANUAL-INSTALL.md           # Step-by-step DIY bring-up guide (English)
@@ -165,7 +167,7 @@ This repository provides the open-source kernel, device tree, and upstream users
 
 - **Full Custom Build Overview, 6 Video Demos & Devlog**: [codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/) ([中文版](https://rom.codecodev.com/y700-ubuntu/))
 - **Free Browser WebUSB Pre-Flight Check** (read-only local check for real hardware model, bootloader unlock, A/B slot, and battery threshold): [tool.codecodev.com/adb/#preflight](https://tool.codecodev.com/adb/#preflight)
-- **Hardware Bring-Up & Multi-Boot Recovery Guides**: [Hardware Deep-Dive](https://codecodev.com/en/guides/y700-ubuntu-hardware/) · [Multi-Boot & Unbrick Guide](https://codecodev.com/en/guides/y700-multiboot/)
+- **Hardware Bring-Up, Short-Edge USB-C & Recovery Guides**: [Hardware Deep-Dive](https://codecodev.com/en/guides/y700-ubuntu-hardware/) · [Short-Edge USB-C & GameSir G8 Fix](https://codecodev.com/en/guides/y700-short-edge-usb-g8/) · [Multi-Boot & Unbrick Guide](https://codecodev.com/en/guides/y700-multiboot/)
 - **Sponsor & Early-Bird Flasher Updates (Afdian)**: [ifdian.net/a/codecodev](https://ifdian.net/a/codecodev)
 
 If you prefer not to cross-compile the kernel, assemble a desktop rootfs, and manually repartition UFS, visit [codecodev.com](https://codecodev.com/en/y700-ubuntu/) to explore the full customized desktop experience, watch all on-device recordings, and follow the upcoming standalone multi-boot launcher and visual WebUSB auto-partition flasher.
