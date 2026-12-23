@@ -1,0 +1,261 @@
+From: Y700 Linux Port <y700@local>
+Subject: [PATCH] regulator/typec: add system-sleep PM to wl2864c and fsa4480
+
+1. drivers/regulator/wl2864c-regulator.c:
+   Switch control supplies (vdd = pm8350c_l4 under bob, vio = camera-io)
+   from permanent devm_regulator_bulk_get_enable() to managed suspend/resume
+   callbacks. When all 7 camera LDO outputs are disabled at system suspend,
+   power down vdd/vio and re-initialize WL2864C registers on resume.
+
+2. drivers/usb/typec/mux/fsa4480.c:
+   Add SYSTEM_SLEEP_PM_OPS so ucsi_handle_connector_change() callbacks arriving
+   while i2c-1 is suspended defer I2C register updates until fsa4480_resume()
+   instead of triggering "i2c i2c-1: Transfer while suspended" kernel WARNs.
+---
+diff --git a/drivers/regulator/wl2864c-regulator.c b/drivers/regulator/wl2864c-regulator.c
+index 0a39c2955..223285b88 100644
+--- a/drivers/regulator/wl2864c-regulator.c
++++ b/drivers/regulator/wl2864c-regulator.c
+@@ -1,11 +1,19 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* WL2864C: register interface from Will Semiconductor datasheet Rev 1.4. */
++#include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/pm.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/regulator/driver.h>
+ 
++struct wl2864c {
++	struct regmap *regmap;
++	struct regulator_bulk_data supplies[2];
++	bool supplies_off;
++};
++
+ static const struct regulator_ops wl2864c_ops = {
+ 	.enable = regulator_enable_regmap,
+ 	.disable = regulator_disable_regmap,
+@@ -43,39 +51,114 @@ static const struct regmap_config wl2864c_regmap = {
+ 	.val_bits = 8,
+ 	.max_register = 0x0f,
+ };
++
++static int wl2864c_init_regs(struct regmap *regmap)
++{
++	int ret, i;
++
++	/* Board-qualified output current limits and active discharge. */
++	ret = regmap_write(regmap, 0x01, 0x2f);
++	if (ret)
++		return ret;
++	ret = regmap_write(regmap, 0x02, 0);
++	if (ret)
++		return ret;
++	/* Independent software control, as in the board's vendor power driver. */
++	for (i = 0x0a; i <= 0x0e; i++) {
++		ret = regmap_write(regmap, i, 0);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static void wl2864c_disable_supplies(void *data)
++{
++	struct wl2864c *wl = data;
++
++	if (!wl->supplies_off) {
++		regulator_bulk_disable(ARRAY_SIZE(wl->supplies), wl->supplies);
++		wl->supplies_off = true;
++	}
++}
++
++static int wl2864c_suspend(struct device *dev)
++{
++	struct wl2864c *wl = dev_get_drvdata(dev);
++	unsigned int en = 0;
++	int ret;
++
++	ret = regmap_read(wl->regmap, 0x0e, &en);
++	if (ret || (en & 0x7f))
++		return 0;
++
++	ret = regulator_bulk_disable(ARRAY_SIZE(wl->supplies), wl->supplies);
++	if (!ret)
++		wl->supplies_off = true;
++	return ret;
++}
++
++static int wl2864c_resume(struct device *dev)
++{
++	struct wl2864c *wl = dev_get_drvdata(dev);
++	int ret;
++
++	if (!wl->supplies_off)
++		return 0;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(wl->supplies), wl->supplies);
++	if (ret)
++		return ret;
++
++	wl->supplies_off = false;
++	usleep_range(1000, 1500);
++	return wl2864c_init_regs(wl->regmap);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(wl2864c_pm_ops, wl2864c_suspend, wl2864c_resume);
++
+ static int wl2864c_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+ 	struct regulator_config config = { .dev = dev };
+-	static const char *const supplies[] = { "vdd", "vio" };
++	struct wl2864c *wl;
+ 	struct regulator_dev *rdev;
+ 	unsigned int revision;
+ 	int ret, i;
+ 
+-	/* Keep the control interface powered independently of individual outputs. */
+-	ret = devm_regulator_bulk_get_enable(dev, ARRAY_SIZE(supplies),
+-					     supplies);
++	wl = devm_kzalloc(dev, sizeof(*wl), GFP_KERNEL);
++	if (!wl)
++		return -ENOMEM;
++
++	wl->supplies[0].supply = "vdd";
++	wl->supplies[1].supply = "vio";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(wl->supplies), wl->supplies);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "control supplies\n");
+-	config.regmap = devm_regmap_init_i2c(client, &wl2864c_regmap);
+-	if (IS_ERR(config.regmap))
+-		return PTR_ERR(config.regmap);
+-	ret = regmap_read(config.regmap, 0, &revision);
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(wl->supplies), wl->supplies);
+ 	if (ret)
+-		return dev_err_probe(dev, ret, "chip revision\n");
+-	/* Board-qualified output current limits and active discharge. */
+-	ret = regmap_write(config.regmap, 0x01, 0x2f);
++		return dev_err_probe(dev, ret, "enable control supplies\n");
++
++	ret = devm_add_action_or_reset(dev, wl2864c_disable_supplies, wl);
+ 	if (ret)
+ 		return ret;
+-	ret = regmap_write(config.regmap, 0x02, 0);
++
++	wl->regmap = devm_regmap_init_i2c(client, &wl2864c_regmap);
++	if (IS_ERR(wl->regmap))
++		return PTR_ERR(wl->regmap);
++	config.regmap = wl->regmap;
++
++	ret = regmap_read(wl->regmap, 0, &revision);
++	if (ret)
++		return dev_err_probe(dev, ret, "chip revision\n");
++
++	ret = wl2864c_init_regs(wl->regmap);
+ 	if (ret)
+ 		return ret;
+-	/* Independent software control, as in the board's vendor power driver. */
+-	for (i = 0x0a; i <= 0x0e; i++) {
+-		ret = regmap_write(config.regmap, i, 0);
+-		if (ret)
+-			return ret;
+-	}
++
++	i2c_set_clientdata(client, wl);
++
+ 	for (i = 0; i < ARRAY_SIZE(wl2864c_desc); i++) {
+ 		rdev = devm_regulator_register(dev, &wl2864c_desc[i], &config);
+ 		if (IS_ERR(rdev))
+@@ -91,7 +174,11 @@ static const struct of_device_id wl2864c_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, wl2864c_of_match);
+ static struct i2c_driver wl2864c_driver = {
+-	.driver = { .name = "wl2864c", .of_match_table = wl2864c_of_match },
++	.driver = {
++		.name = "wl2864c",
++		.of_match_table = wl2864c_of_match,
++		.pm = pm_sleep_ptr(&wl2864c_pm_ops),
++	},
+ 	.probe = wl2864c_probe,
+ };
+ module_i2c_driver(wl2864c_driver);
+diff --git a/drivers/usb/typec/mux/fsa4480.c b/drivers/usb/typec/mux/fsa4480.c
+index 87d323932..8fbf15d5e 100644
+--- a/drivers/usb/typec/mux/fsa4480.c
++++ b/drivers/usb/typec/mux/fsa4480.c
+@@ -10,6 +10,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/pm.h>
+ #include <linux/regmap.h>
+ #include <linux/usb/typec_dp.h>
+ #include <linux/usb/typec_mux.h>
+@@ -68,6 +69,8 @@ struct fsa4480 {
+ 
+ 	u8 cur_enable;
+ 	bool swap_sbu_lanes;
++	bool suspended;
++	bool pending_update;
+ };
+ 
+ static const struct regmap_config fsa4480_regmap_config = {
+@@ -84,6 +87,11 @@ static int fsa4480_set(struct fsa4480 *fsa)
+ 	u8 enable = FSA4480_ENABLE_DEVICE;
+ 	u8 sel = 0;
+ 
++	if (fsa->suspended) {
++		fsa->pending_update = true;
++		return 0;
++	}
++
+ 	if (fsa->swap_sbu_lanes)
+ 		reverse = !reverse;
+ 
+@@ -347,6 +355,35 @@ static void fsa4480_remove(struct i2c_client *client)
+ 	typec_switch_unregister(fsa->sw);
+ }
+ 
++static int fsa4480_suspend(struct device *dev)
++{
++	struct fsa4480 *fsa = dev_get_drvdata(dev);
++
++	mutex_lock(&fsa->lock);
++	fsa->suspended = true;
++	mutex_unlock(&fsa->lock);
++
++	return 0;
++}
++
++static int fsa4480_resume(struct device *dev)
++{
++	struct fsa4480 *fsa = dev_get_drvdata(dev);
++	int ret = 0;
++
++	mutex_lock(&fsa->lock);
++	fsa->suspended = false;
++	if (fsa->pending_update) {
++		fsa->pending_update = false;
++		ret = fsa4480_set(fsa);
++	}
++	mutex_unlock(&fsa->lock);
++
++	return ret;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(fsa4480_pm_ops, fsa4480_suspend, fsa4480_resume);
++
+ static const struct i2c_device_id fsa4480_table[] = {
+ 	{ .name = "fsa4480" },
+ 	{ }
+@@ -363,6 +400,7 @@ static struct i2c_driver fsa4480_driver = {
+ 	.driver = {
+ 		.name = "fsa4480",
+ 		.of_match_table = fsa4480_of_table,
++		.pm = pm_sleep_ptr(&fsa4480_pm_ops),
+ 	},
+ 	.probe		= fsa4480_probe,
+ 	.remove		= fsa4480_remove,

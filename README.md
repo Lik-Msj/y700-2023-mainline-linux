@@ -7,7 +7,7 @@ English | [简体中文](README.zh-CN.md)
 [![Hardware Checks](https://img.shields.io/badge/Self--Test-25%2F25%20Passing-2ea043.svg)](docs/HARDWARE-STATUS.md)
 [![License](https://img.shields.io/badge/License-GPL--2.0-orange.svg)](LICENSE)
 
-Mainline Linux `7.3` device tree, 8 hardware subsystem kernel patches, kernel configuration fragment, 5 companion upstream userspace patches, low-level tuning notes, and reproducible cross-build scripts for the **Lenovo Legion Y700 2nd Gen (2023)** (`TB320FC` / codename `asphalt` / Qualcomm Snapdragon 8+ Gen 1 `SM8475`).
+Mainline Linux `7.3` device tree, 11 hardware subsystem kernel patches, kernel configuration fragment, 5 companion upstream userspace patches, low-level tuning notes, and reproducible cross-build scripts for the **Lenovo Legion Y700 2nd Gen (2023)** (`TB320FC` / codename `asphalt` / Qualcomm Snapdragon 8+ Gen 1 `SM8475`).
 
 Maintained by the author of [codecodev.com](https://codecodev.com/en/y700-ubuntu/).
 
@@ -25,7 +25,7 @@ On top of this open-source kernel foundation, we have built **extensive tablet-f
 
 | Layer | Open-Source Base (This Repository) | Full Customized Experience ([codecodev.com](https://codecodev.com/en/y700-ubuntu/)) |
 |---|---|---|
-| **Kernel & Drivers** | Full `sm8475-lenovo-asphalt.dts`, 8 kernel patches, 5 upstream userspace patches, and cross-build scripts | Built directly from this open kernel tree with ongoing hardware benchmarks and troubleshooting guides |
+| **Kernel & Drivers** | Full `sm8475-lenovo-asphalt.dts`, 11 kernel patches (including Adreno 730 UBWC & GMU HFI/deadlock fixes), 5 upstream userspace patches, and cross-build scripts | Built directly from this open kernel tree with ongoing hardware benchmarks and troubleshooting guides |
 | **Hardware Control & Desktop UX** | Sysfs / DPU / PMIC / DSP interfaces and [low-level tuning notes](docs/TUNING-NOTES.md) | Native GTK4 Hardware Control Center (`y700-control`), custom GNOME 50 Quick Settings tiles (60/120/144 Hz switching, `0 mA` PMIC bypass, DPU color profiles, CS35L45A acoustic EQ, dual X-axis haptic calibration), and 144 Hz anti-flicker desktop integration |
 | **PC Gaming & Graphics** | Adreno 730 Turnip baseline and tuning notes | Pre-tuned ARM64 Steam + FEX-Emu native Turnip Vulkan Thunking, big-core scheduling, and custom large-font 10 Hz SteamOS HUD (*Sekiro* sustained `35–42 FPS` on device) |
 | **Touch Input & Native Apps** | Minimal DIY Ubuntu 26.04 bring-up steps | Frosted glass OSK + zero-translation native ARM64 WeType input method (Shuangpin & voice), native GTK4 triple-camera touch app (`y700-camera`), Waydroid container, and ARM64 dev environment |
@@ -87,8 +87,8 @@ Verified on physical `TB320FC` hardware running Linux `7.3.0-rc3` + Ubuntu 26.04
 | Area | Status | Highlight |
 |---|---|---|
 | Display & Touch | ✅ | 2560×1600 live 60 / 120 / 144 Hz + TDDI sync, hardware CABC/HBM, DPU 3×3 color matrix |
-| Deep Sleep (`s2idle`) | ✅ | Sub-7 ms wake; `82.2%` `CXSD`/`AOSD` AOP deep-sleep residency (~`1.3%/h` standby) |
-| GPU (Adreno 730) | ✅ | Mesa 26.2.4 Turnip Vulkan 1.4 / OpenGL ES 3.2 (`220–862 MHz`, peak scene `1,322 FPS`) |
+| Deep Sleep (`s2idle`) | ✅ | Sub-7 ms wake; `82.2%` `CXSD`/`AOSD` AOP deep-sleep residency (~`1.3%/h` standby), `wl2864c`/`fsa4480` sleep PM |
+| GPU (Adreno 730) | ✅ | Mesa 26.2.4 Turnip Vulkan 1.4 / OpenGL ES 3.2 (`220–862 MHz`, peak scene `1,322 FPS`), A730 UBWC `SP_NC_MODE_CNTL` restore & GMU HFI/SMMU deadlock fixes |
 | Video Hardware Decode | ✅ | Qualcomm Iris V4L2 M2M + VA-API (`msm`): 100 Mbps (peak 114 Mbps) 4K60 HEVC `0` decoder drops live (`107 fps / 1.79×` headless), 1080p60 H.264 `6.98×–7.74×` |
 | Video Hardware Encode | ❌ | VPU20 Gen2 non-secure encode requires TZ-owned `venus_sec_non_pixel` ARP SMMU context; safely disabled |
 | Audio & DP Audio | ✅ | Dual CS35L45A with persistent `persist` factory calibration, WCD938x mic (`1033×` SNR), USB-C DP audio |
@@ -112,7 +112,7 @@ Verified on physical `TB320FC` hardware running Linux `7.3.0-rc3` + Ubuntu 26.04
 ├── configs/
 │   └── y700-asphalt.fragment       # Kconfig fragment merged over upstream sm8475.config
 ├── patches/
-│   ├── kernel/                     # 8 clean subsystem patches + series (against 6c58ad812979)
+│   ├── kernel/                     # 11 clean subsystem patches + series (against 6c58ad812979)
 │   └── userspace/                  # Companion patches for PipeWire, iio-sensor-proxy, AudioReach, libcamera
 ├── scripts/
 │   ├── apply-patches.sh            # Validates and applies patches/kernel/series

@@ -1,7 +1,7 @@
 # Hardware Enablement Status — Lenovo Legion Y700 (2023 / `TB320FC`)
 
 - **Target Device**: Lenovo Legion Y700 (2023), model `TB320FC`, codename `asphalt` (`SM8475` / Snapdragon 8+ Gen 1)
-- **Kernel Base**: Linux `7.3.0-rc3` (`alghiffaryfa19/asphalt-mainline @ 6c58ad812979`) + `patches/kernel/0001–0008`
+- **Kernel Base**: Linux `7.3.0-rc3` (`alghiffaryfa19/asphalt-mainline @ 6c58ad812979`) + `patches/kernel/0001–0011`
 - **Verification Environment**: Ubuntu 26.04.1 LTS ARM64, GNOME 50.1 Wayland, Mesa 26.2.4 Turnip
 - **Self-Test Status**: **25/25** checks passing across cold boot and `s2idle` suspend/resume (`systemctl --failed` = `0`, zero kernel `WARN` taints, zero UFS errors)
 
@@ -12,8 +12,8 @@
 | Display (2560×1600) | ✅ Working | `panel-novatek-nt36523` + `ktz8866` + `msm` DPU | Live 60 / 120 / 144 Hz switching, hardware CABC & outdoor HBM, zero-overhead DPU 3×3 CTM color profiles, clean off-sequence |
 | Multi-Touch | ✅ Working | `novatek-nt36523n-spi` | Synced 60 / 120 / 144 Hz TDDI touch timing; hardened resume wake packets |
 | Active Stylus | 🟡 Driver ready (pending pen test) | `novatek-nt36523n-spi` (`pen_enable`) | SPI protocol (`0x7b 0x01`), 4096-level pressure, ±60° tilt, hover, dual side buttons implemented; awaiting physical pen testing |
-| GPU (Adreno 730) | ✅ Working | `msm` + Mesa 26.2.4 Turnip / Freedreno | Vulkan 1.4 & OpenGL ES 3.2 (220–862 MHz); `TU_DEBUG=flushall` avoids GTK4 dynamic resize slice flicker on desktop |
-| Deep Sleep (`s2idle` AOP) | ✅ Working | `rpmhpd` + `qcom_stats` + `pmk8350_rtc` | Short-press wake `< 7 ms`; 300s battery suspend reaches `APSS 98.2%`, `DDR LPM 82.3%`, `CXSD 82.2%`, `AOSD 82.2%` (~`1.3%/h` standby) |
+| GPU (Adreno 730) | ✅ Working | `msm` + Mesa 26.2.4 Turnip / Freedreno | Vulkan 1.4 & OpenGL ES 3.2 (220–862 MHz); patch `0009` fixes A730 UBWC `SP_NC_MODE_CNTL` compute scrambling, patch `0010` fixes GMU HFI IRQ bit-stealing (`0` spurious `hfi` IRQs) & SMMU fault-capture AB-BA deadlock; `TU_DEBUG=flushall` avoids GTK4 dynamic resize flicker |
+| Deep Sleep (`s2idle` AOP) | ✅ Working | `rpmhpd` + `qcom_stats` + `pmk8350_rtc` | Short-press wake `< 7 ms`; 300s battery suspend reaches `APSS 98.2%`, `DDR LPM 82.3%`, `CXSD 82.2%`, `AOSD 82.2%` (~`1.3%/h` standby); patch `0011` adds `wl2864c` & `fsa4480` system-sleep PM |
 | CPU & Memory Bus Scaling | ✅ Working | SM8475 `cpufreq` + dual `qcom-bwmon` | Full 2.02 / 2.75 / 3.19 GHz clocks; DDR + CPU→LLCC dynamic hardware scaling (`2.2–12.8` / `4.6–16.3 GB/s`) |
 | Video Decode (Iris) | ✅ Working | `qcom-iris` V4L2 M2M + VA-API (`msm`) | 1080p60 H.264/HEVC/VP9 & **100 Mbps (peak 114 Mbps) 4K60 HEVC** (`107 fps` headless, `0` decoder drops live @ 144 Hz); clean `s2idle` resume (see [TUNING-NOTES.md](TUNING-NOTES.md) for 10-bit `p010` DMABUF caveat) |
 | Video Encode (VPU20) | ❌ Silicon limit | `qcom-iris` (`no_encoder = true`) | Hardware routes mandatory `HFI_BUFFER_ARP` via TrustZone-owned `venus_sec_non_pixel` SMMU context; `/dev/video1` safely disabled (use multi-core `x264enc`) |

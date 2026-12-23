@@ -6,3 +6,6 @@
 0006-media-i2c-asphalt-sensors-and-dw9768-vcm-autofocus.patch
 0007-asoc-cs35l45-factory-cal-wcd-irq-guard-and-sc8280xp.patch
 0008-ufs-clk-deep-sleep-quiesce-fix-and-qcom-battmgr-bypass.patch
+0009-drm-msm-a6xx-fix-a730-sp-nc-mode-cntl-ubwc-restore.patch
+0010-drm-msm-a6xx-fix-gmu-hfi-irq-race-and-fault-coredump-deadlock.patch
+0011-pm-wl2864c-and-fsa4480-system-sleep-support.patch

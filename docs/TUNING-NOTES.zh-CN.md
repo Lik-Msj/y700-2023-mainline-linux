@@ -64,6 +64,14 @@ hwdec=vaapi
 
 ---
 
+## 5. Adreno 730 内核稳定性修复（`patches/kernel/0009–0011`）
+
+- **UBWC 计算着色器 / DXVK 宏块花屏修复（`0009`）**：Adreno 730（`SM8475` / LPDDR5 HBB 16）在原有初始化顺序中 `a6xx_set_hwcg()` 早于 `a6xx_set_ubwc_config()` 执行，导致 `USPTP` 内 `SP_NC_MODE_CNTL` 停留在默认值 `0x2`（HBB 14），且 `a7xx_pwrup_reglist` 漏掉了抢占/唤醒后的 `SP_NC_MODE_CNTL` 恢复。补丁 `0009` 调整初始化顺序并加入 `a730_pwrup_reglist`，彻底消除计算着色器与 DXVK 游戏的横向条纹花屏（实测计算写入校验误码率由 5.5%–20% 降至 `0.00%`）。
+- **GMU HFI 中断竞态与 SMMU 故障转储死锁修复（`0010`）**：`a6xx_hfi_irq()` 此前将 `GMU2HOST_INTR_INFO` 全位写回 `INTR_CLR`，并发清掉轮询中的 `MSGQ`/OOB 应答位导致 `HFI_H2F_MSG_GX_BW_PERF_VOTE` 1 秒超时与响应队列错位；同时 `adreno_fault_handler()` 在获取 `gpu->lock` 前重置 `fault_coredump_done`，与持锁恢复线程 `gpu-worker` 形成 AB-BA 永久 `D` 态死锁并阻塞 `s2idle`。补丁 `0010` 将中断确认收敛到 `A6XX_HFI_IRQ_MASK`、在 GMU 启动阶段提前屏蔽并回读 `GMU2HOST_INTR_MASK`，并将故障同步改为有界 `wait_on_bit_timeout(2000ms)` 单次重试与 `mutex_trylock` / 非阻塞 runtime PM（实测 40+ 轮 GMU 休眠唤醒与 48 次调频后 `hfi` 异常中断为 `0`，`dmesg` 零超时）。
+- **摄像头稳压器与 Type-C 模拟开关休眠电源管理（`0011`）**：为 `wl2864c-regulator` 增加休眠断电与唤醒恢复，为 `fsa4480` 增加 `SYSTEM_SLEEP_PM_OPS` 以延迟处理 `i2c-1` 挂起期间到达的 UCSI 回调，消除休眠期 I2C 告警。
+
+---
+
 ## 想了解完整的整机定制方案？
 
 本文记录的是面向 DIY 编译者的底层调优参考。若想了解我们在整机桌面交互、原生 GTK4 硬件控制中心、GNOME 50 快捷磁贴、磨砂软键盘与原生 ARM64 微信输入法、触控三摄相机、放大字号 SteamOS 性能浮窗等方面的完整定制内容，并观看 6 支真机录屏演示，欢迎访问 **[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)**。

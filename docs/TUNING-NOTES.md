@@ -64,6 +64,14 @@ The onboard WCN6855 Wi-Fi 6E card can emit periodic PCIe AER correctable warning
 
 ---
 
+## 5. Adreno 730 Kernel Stability Fixes (`patches/kernel/0009–0011`)
+
+- **UBWC compute/DXVK macrotile corruption (`0009`)**: On Adreno 730 (`SM8475` / LPDDR5 HBB 16), `a6xx_set_hwcg(gpu, true)` previously ran before `a6xx_set_ubwc_config()`, leaving `SP_NC_MODE_CNTL` in `USPTP` at reset default `0x2` (HBB 14), and `a7xx_pwrup_reglist` omitted `REG_A6XX_SP_NC_MODE_CNTL` across preemption/power-up. Patch `0009` fixes initialization ordering and adds `a730_pwrup_reglist`, eliminating compute/DXVK horizontal tile scrambling (verified `0.00%` mismatch across compute `imageStore` tests and *Sekiro* live gameplay).
+- **GMU HFI IRQ race & SMMU fault-capture deadlock (`0010`)**: `a6xx_hfi_irq()` previously cleared all bits in `GMU2HOST_INTR_INFO` rather than masking to `A6XX_HFI_IRQ_MASK`, stealing polled `MSGQ`/OOB ack bits and causing 1-second `HFI_H2F_MSG_GX_BW_PERF_VOTE` timeouts; separately, `adreno_fault_handler()` re-initialized `fault_coredump_done` before taking `gpu->lock`, causing a permanent AB-BA `D`-state deadlock with `recover_worker` (`gpu-worker`) that could also block `s2idle`. Patch `0010` restricts HFI IRQ acks to owned bits, masks/flushes `GMU2HOST_INTR_MASK` across GMU boot, replaces the completion with a bounded `wait_on_bit_timeout` (`2000 ms`, single retry), and uses `mutex_trylock` + non-blocking runtime PM in fault capture (verified `0` spurious `hfi` IRQs across 40+ GMU resume cycles and 48 devfreq transitions).
+- **Camera regulator & Type-C mux sleep PM (`0011`)**: Adds `SYSTEM_SLEEP_PM_OPS` to `wl2864c-regulator` (powers down `vdd`/`vio` during suspend when camera LDOs are idle) and `fsa4480` (defers UCSI I2C updates arriving while `i2c-1` is suspended).
+
+---
+
 ## Looking for the Complete Tuned Desktop Experience?
 
 These notes cover the open low-level configuration points for DIY builders. For the full customized desktop integration—including the native GTK4 Hardware Control Center, GNOME 50 quick tiles, frosted OSK + native ARM64 input method stack, touch camera app, large-font SteamOS overlay, and 6 on-device video demos—visit **[codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/)**.
