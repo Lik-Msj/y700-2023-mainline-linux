@@ -27,7 +27,17 @@ hwdec=vaapi
 - Steady-state GPU frame timing: `~1.27 ms` fresh / `0.50 ms` redraw
 
 > [!WARNING]
-> **10-bit `p010` DMABUF caveat on Turnip Vulkan:** Although headless VA-API decodes 10-bit HEVC (`Main 10`) cleanly at `103 fps`, directly importing zero-copy `vaapi[p010]` DMABUF surfaces into Mesa Turnip Vulkan on an active display currently risks an SMMU/GPU reset on SM8475 (likely due to `P010`/`TP10` modifier handling). For 10-bit HEVC live playback, pass `--hwdec=vaapi-copy` until upstream Turnip `p010` import matures.
+> **10-bit `p010` DMABUF caveat on Turnip Vulkan:** Although headless VA-API decodes 10-bit HEVC (`Main 10`) cleanly at `103 fps`, directly importing zero-copy `vaapi[p010]` DMABUF surfaces into Mesa Turnip Vulkan on an active display currently risks an SMMU/GPU reset on SM8475 (likely due to `P010`/`TP10` modifier handling). For 10-bit HEVC live playback in `mpv`, pass `--hwdec=vaapi-copy` until upstream Turnip `p010` import matures.
+
+### Browser 4K60 & 8K30 VA-API Acceleration (`patches/userspace/0006`)
+
+Chromium/Brave's cached `NativePixmap` pool triggers persistent surface copies inside `libva-v4l2` (`qcom_drv_video.so`). On SM8475 (`dma-coherent` Iris + `MSM_BO_CACHED_COHERENT` GEM buffers), the default synchronous Freedreno `glCopyImageSubData` + `glFinish()` path stalls `vaEndPicture()` for `16–49 ms` at 8K30 while saturating the GPU at `862 MHz` against 144 Hz Wayland compositing. Additionally, `hevc_bitstream()` previously stripped and re-inserted emulation-prevention bytes across the entire 250–400 KB CABAC payload per frame.
+
+Applying `patches/userspace/0006-libva-v4l2-coherent-bigcore-copy-and-hevc-fastpath.patch` adds big-core-pinned (`cpu_capacity` auto-discovered, 3 big cores by default) work-stealing coherent CPU copy plus a bit-exact HEVC/H.264 slice-header fast path:
+
+- **Brave 4K60 HEVC + 144 Hz overlay**: `40–44 FPS` (`6.3–8.3 ms` GPU copy) → **`60.0 FPS` locked** (`1.27 ms` copy median, GPU `252 MHz`)
+- **Brave 8K30 8-bit HEVC (69 Mbps) + 144 Hz overlay**: `14–17 FPS` (`16.3 ms` med / `90.3 ms` max, GPU `862 MHz`) → **`30.0 FPS` locked, `0` drops** (`3.34 ms` med / `8.74 ms` max, GPU `220 MHz`)
+- **Brave 8K30 10-bit Main10 (`P010`, 99.5 MB/frame) + 144 Hz overlay**: `<15 FPS` → **`30.0 FPS` locked, `0` drops** (`6.57 ms` copy median)
 
 ---
 

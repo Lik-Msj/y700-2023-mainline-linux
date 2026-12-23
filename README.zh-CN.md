@@ -7,7 +7,7 @@
 [![Hardware Checks](https://img.shields.io/badge/实机自检-25%2F25%20全部通过-2ea043.svg)](docs/HARDWARE-STATUS.md)
 [![License](https://img.shields.io/badge/License-GPL--2.0-orange.svg)](LICENSE)
 
-本仓库包含**联想拯救者 Y700 二代（2023 款）**（`TB320FC` / 代号 `asphalt` / 骁龙 8+ Gen 1 `SM8475`）的主线 Linux `7.3` 设备树（DTS）、11 组硬件驱动子系统补丁、内核配置片段、5 组上游用户态配套补丁、底层调优笔记及可复现交叉编译脚本。
+本仓库包含**联想拯救者 Y700 二代（2023 款）**（`TB320FC` / 代号 `asphalt` / 骁龙 8+ Gen 1 `SM8475`）的主线 Linux `7.3` 设备树（DTS）、11 组硬件驱动子系统补丁、内核配置片段、6 组上游用户态配套补丁、底层调优笔记及可复现交叉编译脚本。
 
 由 [codecodev.com](https://rom.codecodev.com/y700-ubuntu/) 独立维护。
 
@@ -25,7 +25,7 @@
 
 | 维度 | 本 GitHub 仓库（开源底座） | [codecodev.com](https://rom.codecodev.com/y700-ubuntu/)（整机深度定制体验） |
 |---|---|---|
-| **内核与硬件驱动** | 完整 `sm8475-lenovo-asphalt.dts`、11 组内核补丁（含 Adreno 730 UBWC 与 GMU HFI/死锁修复）、5 组上游用户态补丁与构建脚本 | 基于同一套开源内核构建，持续同步实测数据、排障手册与硬件边界记录 |
+| **内核与硬件驱动** | 完整 `sm8475-lenovo-asphalt.dts`、11 组内核补丁（含 Adreno 730 UBWC 与 GMU HFI/死锁修复）、6 组上游用户态补丁（含浏览器 8K30 VA-API 提速）与构建脚本 | 基于同一套开源内核构建，持续同步实测数据、排障手册与硬件边界记录 |
 | **硬件控制与桌面交互** | 底层 sysfs / DPU / PMIC / DSP 接口与 [底层调优笔记](docs/TUNING-NOTES.zh-CN.md) | 原生 GTK4 硬件控制中心（`y700-control`）、GNOME 50 定制快捷磁贴（60/120/144 Hz 切刷、0 mA 硬件旁路、DPU 硬件色彩、CS35L45A 声学调音与双 X 轴马达校准）、144 Hz 防闪屏集成 |
 | **PC 游戏与图形栈** | Adreno 730 Turnip 驱动与基础环境说明 | 预调优 ARM64 Steam + FEX-Emu 原生 Turnip Vulkan Thunking、大核调度与定制放大字号 10 Hz SteamOS 性能浮窗（《只狼》实机 `35–42 FPS`） |
 | **平板输入与原生应用** | 标准桌面基础环境 DIY 步骤 | 定制毛玻璃软键盘 + 零转译原生 ARM64 微信输入法（小鹤双拼与语音）、原生三摄触控相机（`y700-camera`）、Waydroid 安卓容器与完整 ARM64 开发栈 |
@@ -89,7 +89,7 @@
 | 显示屏与触控 | ✅ | 2560×1600 支持 60 / 120 / 144 Hz 实时切换并同步 TDDI 触控、硬件 CABC/HBM、DPU 3×3 硬件色彩矩阵 |
 | 深度休眠（`s2idle`） | ✅ | 短按电源键 `< 7 ms` 亮灭屏；纯电池深睡 `CXSD/AOSD 82.2%` 驻留，折算待机约 `1.3%/小时`，含 `wl2864c`/`fsa4480` 休眠电源管理 |
 | GPU（Adreno 730） | ✅ | Mesa 26.2.4 Turnip Vulkan 1.4 / OpenGL ES 3.2（`220–862 MHz`，峰值场景 `1,322 FPS`），含 A730 UBWC `SP_NC_MODE_CNTL` 恢复与 GMU HFI/SMMU 死锁修复 |
-| 硬件视频解码 | ✅ | 高通 Iris V4L2 M2M + VA-API（`msm`）：100 Mbps（峰值 114 Mbps）4K60 HEVC 实机 `0` 解码丢帧（无头 `107 fps / 1.79×`），1080p60 H.264 `6.98×–7.74×` |
+| 硬件视频解码 | ✅ | 高通 Iris V4L2 M2M + VA-API（`msm`）：100 Mbps 4K60 HEVC `0` 丢帧（无头 `107 fps`）；配合 `libva-v4l2` 补丁 `0006`，Brave 144 Hz 弹幕下 **8K30 8-bit/10-bit HEVC 锁满 `30.0 FPS` 零丢帧** |
 | 硬件视频编码 | ❌ | 实机验证 VPU20 Gen2 编码受 TrustZone 安全 SMMU 上下文限制，内核已安全关闭（录屏改用多核 `x264enc`） |
 | 双扬声器与 DP 音频 | ✅ | 双 CS35L45A 跨休眠持久化 `persist` 出厂校准、WCD938x 麦克风（`1033×` SNR）、USB-C DisplayPort 硬件音频 |
 | 双 X 轴 HD 马达 | ✅ | 双 AW86927 原厂 8V 自动刹车 SRAM 波形、BEMF F0 谐振自校准与 24 kHz 立体声 PCM RTP |
@@ -113,7 +113,7 @@
 │   └── y700-asphalt.fragment       # 基于上游 sm8475.config 的内核配置增量
 ├── patches/
 │   ├── kernel/                     # 11 个按子系统拆分的内核补丁与 series（基于 6c58ad812979）
-│   └── userspace/                  # PipeWire / iio-sensor-proxy / AudioReach / libcamera 上游补丁
+│   └── userspace/                  # PipeWire / iio-sensor-proxy / AudioReach / libcamera / libva-v4l2 上游补丁
 ├── scripts/
 │   ├── apply-patches.sh            # 校验并按序合入全部内核补丁
 │   └── build-kernel.sh             # 可复现 ARM64 内核、DTB 与模块交叉编译脚本

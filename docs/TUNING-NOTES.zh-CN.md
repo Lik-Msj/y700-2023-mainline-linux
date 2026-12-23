@@ -27,7 +27,17 @@ hwdec=vaapi
 - 单帧 GPU 渲染耗时约 `1.27 ms`（重绘 `0.50 ms`）。
 
 > [!WARNING]
-> **10-bit `p010` DMABUF 导入注意事项**：虽然无头 VA-API 可稳定以 `103 fps` 硬解 10-bit `Main 10` 片源，但在亮屏状态下直接将 10-bit `vaapi[p010]` 零拷贝 DMABUF 导入 Mesa Turnip Vulkan 目前可能触发 SM8475 SMMU/GPU 复位（与 `P010`/`TP10` modifier 协商相关）。在桌面直接播放 10-bit HEVC 片源时，建议显式使用 `--hwdec=vaapi-copy` 规避，待上游 Turnip 完善支持后再切回零拷贝。
+> **10-bit `p010` DMABUF 导入注意事项**：虽然无头 VA-API 可稳定以 `103 fps` 硬解 10-bit `Main 10` 片源，但在亮屏状态下直接将 10-bit `vaapi[p010]` 零拷贝 DMABUF 导入 Mesa Turnip Vulkan 目前可能触发 SM8475 SMMU/GPU 复位（与 `P010`/`TP10` modifier 协商相关）。在桌面使用 `mpv` 直接播放 10-bit HEVC 片源时，建议显式使用 `--hwdec=vaapi-copy` 规避，待上游 Turnip 完善支持后再切回零拷贝。
+
+### 浏览器 4K60 与 8K30 VA-API 提速（`patches/userspace/0006`）
+
+Chromium / Brave 复用预导出的 `NativePixmap` 缓冲池，会在 `libva-v4l2`（`qcom_drv_video.so`）内触发每帧持久表面拷贝。在 SM8475（`dma-coherent` Iris + `MSM_BO_CACHED_COHERENT` 一致性 GEM）上，原有同步 Freedreno `glCopyImageSubData` + `glFinish()` 路径在 8K30 下会使 `vaEndPicture()` 阻塞 `16–49 ms` 并把 GPU 顶满至 `862 MHz`，与 144 Hz Wayland 浏览器合成产生严重抢占；同时 `hevc_bitstream()` 每帧都会对整段 250–400 KB CABAC 载荷做两遍逐字节防竞争字节剥离与回填。
+
+合入 `patches/userspace/0006-libva-v4l2-coherent-bigcore-copy-and-hevc-fastpath.patch` 后，通过 `cpu_capacity` 自动发现大核并启用 3 大核工作窃取一致性拷贝与比特级等价的 HEVC/H.264 切片头快路径，Brave 144 Hz 弹幕叠层下实测提升显著：
+
+- **4K60 HEVC + 144 Hz 弹幕**：`40–44 FPS`（GPU 拷贝 `6.3–8.3 ms`）→ **锁满 `60.0 FPS`**（拷贝中位 `1.27 ms`，GPU 降至 `252 MHz`）
+- **8K30 8-bit HEVC（69 Mbps）+ 144 Hz 弹幕**：`14–17 FPS`（中位 `16.3 ms` / 峰值 `90.3 ms`，GPU `862 MHz`）→ **锁满 `30.0 FPS` 零丢帧**（中位 `3.34 ms` / 峰值 `8.74 ms`，GPU 降至 `220 MHz`）
+- **8K30 10-bit Main10（`P010`，99.5 MB/帧）+ 144 Hz 弹幕**：`<15 FPS` → **锁满 `30.0 FPS` 零丢帧**（拷贝中位 `6.57 ms`）
 
 ---
 
