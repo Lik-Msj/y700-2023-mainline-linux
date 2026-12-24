@@ -6,21 +6,19 @@
 [![SoC](https://img.shields.io/badge/SoC-SM8475%20%2F%20asphalt-6e56cf.svg)](arch/arm64/boot/dts/qcom/sm8475-lenovo-asphalt.dts)
 [![License](https://img.shields.io/badge/License-GPL--2.0-orange.svg)](LICENSE)
 
-这是我在联想拯救者 Y700 二代（2023 款，型号 `TB320FC`，代号 `asphalt`，骁龙 8+ Gen 1 / SM8475）上跑主线 Linux 用的内核补丁、设备树和配置，基于 kernel.org 的 Linux 7.3.11。
+面向**联想拯救者 Y700 二代（2023 款，`TB320FC` / `asphalt` / 骁龙 8+ Gen 1 `SM8475`）**的官方主线 **Linux 7.3.11** 移植仓库，包含完整设备树、10 组按子系统拆分的内核补丁、实机验证的 `defconfig`，以及 6 个需要修改上游源码的用户态补丁。
 
-**用这个仓库自己编译，可以正常开机进入 Ubuntu 桌面。**
+在消费级高通平板上做主线 Linux，真正的分水岭不在“点亮屏幕”，而在把显示时序、存储与 GPU 频点、TrustZone 安全域下的视频编解码、AOP 深度休眠和双口供电逻辑全部拉齐到可长期日用的状态。我平时在这台平板上以 ARM64 Ubuntu 26.04.1 LTS（GNOME 50 Wayland）作为主力环境，这个仓库沉淀的正是其中的**内核与硬件驱动底座**——配合从本机提取的闭源固件、标准根文件系统与匹配的 Header v4 启动镜像，**基于本仓即可从源码构建并正常启动原生 Linux 桌面**。
 
-我自己的这台平板日常跑 ARM64 Ubuntu 26.04.1 LTS（GNOME 50 Wayland）。这个仓库是其中内核和底层驱动这一层，外加 6 个需要改上游源码才能正常工作的用户态补丁。
-
-需要自己准备原机固件、根文件系统和启动镜像。如果你是看了官网演示找过来的，画面里的硬件控制中心、GNOME 快捷磁贴、输入法集成和后台守护进程是我另外维护的桌面层，不在这个仓库里。
+需要提前厘清的架构边界在于：厂商闭源固件受限于版权与分发约束无法随仓发布，面向平板日常交互的桌面集成层（硬件控制中心、GNOME 快捷磁贴、后台硬件守护进程、输入法集成及多系统引导等）也在本仓之外独立维护。因此单编本仓拿到的是完整的硬件支撑层，而非官网演示里的整机桌面成品。
 
 <p align="center">
   <img src="assets/zh/hero-desktop.jpg" alt="Y700 二代运行 Ubuntu 26.04.1（完整桌面环境）" width="960">
   <br>
-  <sub>我平时在用的完整 Ubuntu 桌面，包含本仓库之外的顶栏磁贴与桌面工具，见下文说明。</sub>
+  <sub>截图环境为作者日常使用的完整 Ubuntu 桌面，包含本仓库之外的顶栏磁贴与平板交互工具，具体边界见下文。</sub>
 </p>
 
-## 仓库里有什么
+## 仓库结构
 
 | 内容 | 路径 |
 |---|---|
@@ -35,11 +33,11 @@
 
 `patches/userspace/` 里的 6 个补丁分别对应 PipeWire、`iio-sensor-proxy`（2 个）、AudioReach DP 音频拓扑、libcamera 0.7.0 和 `qcom-va-driver`（`libva-v4l2`），需要自己拉对应上游源码编译，内核构建脚本不会处理它们。
 
-## 自己编译能用到哪些功能
+## 内核与驱动支持范围
 
-按 [手工安装与启动指南](docs/MANUAL-INSTALL.zh-CN.md) 编好内核、从自己平板提取固件、打包启动镜像之后，可以正常亮屏进入 Ubuntu Wayland，底层硬件基本都能通。
+按 [手工安装与启动指南](docs/MANUAL-INSTALL.zh-CN.md) 完成内核编译、本机固件提取与三镜像打包后，设备可正常启动进入 Ubuntu Wayland，核心硬件在驱动层均已跑通。
 
-下表只写本仓库内核和上游补丁能覆盖的部分（在 Linux 7.3.11 + Ubuntu 26.04.1 + Mesa 26.2.4 上实测）。完整驱动状态与跑分数据分别见 [docs/HARDWARE-STATUS.md](docs/HARDWARE-STATUS.md) 和 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+下表仅列出本仓库内核补丁与 6 个上游用户态补丁所覆盖的能力（基于 Linux 7.3.11 + Ubuntu 26.04.1 + Mesa 26.2.4 实测）。完整子系统状态与测试数据见 [docs/HARDWARE-STATUS.md](docs/HARDWARE-STATUS.md) 和 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 | 硬件 | 状态 | 说明 |
 |---|---|---|
@@ -64,7 +62,7 @@
 3. **按 Header v4 打三份启动镜像**：TB320FC 的 ABL 从 `vendor_boot` 读 DTB 和内核命令行，原厂 `dtbo` 还带 Gunyah HypOverlay。只把 DTB 拼在内核后面刷单个 `boot.img` 会卡在开机 Logo，B 槽需要配套刷 `boot_b.img`、`vendor_boot_b.img` 和 4 KiB 全零 `dtbo_b.img`。
 4. **短边 USB-C 和小鸡 G8**：两个 C 口共用一条 USB 2.0 数据通路（由 `TLMM GPIO 88` 切换）。我一开始以为切通数据线小鸡 G8 就能用了，实际测下来普通扩展坞已经能认，G8 还是反复闪灯断连，顺着抓 ADSP 日志才翻出南芯 `SC2150` 的 VCONN 时序问题。排查过程、引脚和日志都在 [短边 USB-C 与小鸡 G8 逆向记录](docs/SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md) 里，但日常负责自动切换和救援的是用户态服务 `y700-usb-autorole`，没有包含在本仓库中。
 
-## 本仓库不包含的部分
+## 架构边界：本仓库之外的桌面集成层
 
 内核只管把硬件和接口跑通；为了让平板日常真的顺手，我另外在 Ubuntu 桌面层写了一套配套工具和后台服务，这些没有放在这个仓库里：
 
@@ -117,7 +115,7 @@ out/
 
 **动手前务必完整备份 `persist` 分区**，里面存着每台机器独有的双扬声器出厂校准数据，弄丢了没法拿别人机器的补。
 
-## 折腾记录与文档
+## 技术文档与排查记录
 
 - [手工安装与启动指南](docs/MANUAL-INSTALL.zh-CN.md) — 固件路径、Ubuntu rootfs、三镜像打包与恢复
 - [硬件适配状态](docs/HARDWARE-STATUS.md) — 各子系统驱动、依赖条件和已知限制

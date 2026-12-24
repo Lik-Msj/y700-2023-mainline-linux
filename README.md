@@ -6,21 +6,19 @@ English | [简体中文](README.zh-CN.md)
 [![SoC](https://img.shields.io/badge/SoC-SM8475%20%2F%20asphalt-6e56cf.svg)](arch/arm64/boot/dts/qcom/sm8475-lenovo-asphalt.dts)
 [![License](https://img.shields.io/badge/License-GPL--2.0-orange.svg)](LICENSE)
 
-These are the kernel patches, device tree, and configuration I use to run mainline Linux on my **Lenovo Legion Y700 2nd Gen (2023)** (`TB320FC`, codename `asphalt`, Snapdragon 8+ Gen 1 / `SM8475`). The current patch series is based on Linux 7.3.11 from kernel.org.
+Mainline **Linux 7.3.11** bring-up for the **Lenovo Legion Y700 2nd Gen (2023)** (`TB320FC` / codename `asphalt` / Snapdragon 8+ Gen 1 `SM8475`), providing the device tree, 10 subsystem kernel patches against vanilla kernel.org sources, a live-tested `defconfig`, and 6 companion patches for upstream userspace components.
 
-**You can build this repository and boot a native ARM64 Ubuntu Wayland desktop on the tablet.**
+Bringing mainline Linux to a consumer Qualcomm tablet is less about getting a framebuffer up and more about closing the gap across display timings, UFS/GPU operating points, TrustZone-gated video encode/decode, AOP deep sleep, and dual-port USB-C power logic until the hardware holds up under daily use. I run ARM64 Ubuntu 26.04.1 LTS (GNOME 50 Wayland) as my daily environment on this device; this repository contains the **kernel and hardware-enablement foundation** of that setup. Paired with firmware extracted from your own tablet, a standard root filesystem, and matching Header v4 boot images, **this tree builds from source and boots a working native Linux desktop**.
 
-My own tablet runs Ubuntu 26.04.1 LTS with GNOME 50 on Wayland. This repository holds the kernel and low-level driver layer of that setup, plus 6 patches against upstream userspace projects that are needed for hardware features like camera color, auto-rotation, DisplayPort audio, and browser 8K30 playback.
-
-You still need firmware extracted from your own tablet, a root filesystem, and matching boot images. If you came here from the demo videos on my website, the hardware control center, GNOME Quick Settings tiles, IME integration, and background daemons shown there are part of a separate desktop layer that is not included in this repository.
+One architectural boundary to clarify upfront: proprietary vendor firmware cannot be redistributed here, and the tablet-oriented desktop layer shown in demos (hardware control center, GNOME Quick Settings tiles, background hardware daemons, input-method integration, and multi-OS boot tooling) is maintained separately outside this repository. Building this repository gives you the complete hardware foundation rather than the pre-integrated desktop environment.
 
 <p align="center">
   <img src="assets/en/hero-desktop.jpg" alt="Lenovo Legion Y700 (2023) running Ubuntu 26.04.1 (full desktop setup)" width="960">
   <br>
-  <sub>The full Ubuntu setup I daily-drive on the tablet; the top-bar tiles and custom desktop apps are maintained outside this repository.</sub>
+  <sub>Captured on my daily Ubuntu desktop environment, which includes top-bar tiles and tablet utilities maintained outside this repository (see scope below).</sub>
 </p>
 
-## What's in this repository
+## Repository structure
 
 | Item | Path |
 |---|---|
@@ -35,11 +33,11 @@ The build script fetches the vanilla Linux 7.3.11 tarball from kernel.org and ve
 
 The 6 userspace patches target PipeWire, `iio-sensor-proxy` (2 patches), Linaro `audioreach-topology`, `libcamera` 0.7.0, and `qcom-va-driver` (`libva-v4l2`). You need to fetch and build those upstream repos separately; `build-kernel.sh` only builds the kernel.
 
-## What works when you build it yourself
+## Kernel & driver enablement scope
 
-If you follow [docs/MANUAL-INSTALL.md](docs/MANUAL-INSTALL.md) (build the kernel, extract firmware from your own tablet, prepare an Ubuntu rootfs, and pack the boot images), the tablet boots into Wayland and almost all core hardware works at the driver level.
+Following [docs/MANUAL-INSTALL.md](docs/MANUAL-INSTALL.md) (building the kernel, extracting firmware from your own tablet, assembling an Ubuntu rootfs, and packing the three Header v4 boot images) boots a working Wayland desktop with core hardware enabled at the driver level.
 
-The table below only covers what this repository and its companion patches provide (tested on Linux 7.3.11 + Ubuntu 26.04.1 + Mesa 26.2.4). See [docs/HARDWARE-STATUS.md](docs/HARDWARE-STATUS.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full details and numbers.
+The table below covers only what this kernel tree and its 6 companion userspace patches provide (verified on Linux 7.3.11 + Ubuntu 26.04.1 + Mesa 26.2.4). See [docs/HARDWARE-STATUS.md](docs/HARDWARE-STATUS.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for subsystem details and measurements.
 
 | Hardware | Status | Notes |
 |---|---|---|
@@ -64,7 +62,7 @@ Four things you need to handle yourself:
 3. **Header v4 three-image boot layout**: TB320FC's ABL reads the DTB and kernel command line from `vendor_boot`, and stock `dtbo` applies a Gunyah HypOverlay. Flashing only a single `boot.img` with an appended DTB hangs on the splash logo—slot B needs matching `boot_b.img`, `vendor_boot_b.img`, and a 4 KiB all-zero `dtbo_b.img`.
 4. **Short-edge USB-C & GameSir G8**: Both USB-C ports share one USB 2.0 data path switched by `TLMM GPIO 88`. I initially expected toggling `GPIO 88` to make pass-through controllers work too—normal docks enumerated right away, yet the GameSir G8 still looped on blinking LEDs, which led me to pull ADSP logs and trace the Southchip `SC2150` VCONN bug. The pinout, logs, and rescue logic are all documented in [docs/SHORT-EDGE-USB-AND-G8-FIX.md](docs/SHORT-EDGE-USB-AND-G8-FIX.md), while the automatic switching/rescue daemon (`y700-usb-autorole`) lives outside this repository.
 
-## What's not in this repository
+## Architectural boundary: desktop layer outside this repository
 
 The kernel exposes the hardware; to make the tablet comfortable to use day to day, I maintain a separate userspace/desktop layer outside this repository:
 
@@ -117,7 +115,7 @@ Full instructions covering backups, firmware extraction, Ubuntu rootfs assembly,
 
 **Back up your `persist` partition before modifying anything**—it holds your tablet's factory dual-speaker impedance calibration, which cannot be replaced from another unit.
 
-## Notes & documentation
+## Technical notes & documentation
 
 - [Manual Install & Boot Guide](docs/MANUAL-INSTALL.md) — firmware paths, Ubuntu rootfs, three-image packing, and recovery
 - [Hardware Status](docs/HARDWARE-STATUS.md) — subsystem breakdown, requirements, and known limits
