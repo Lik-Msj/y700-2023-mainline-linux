@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Reproducible ARM64 kernel + DTB + modules cross-build script for Lenovo Legion Y700 (2023 / TB320FC).
+# Base: Official kernel.org mainline Linux 7.3.11 + patches/kernel/0001..0010.
 #
 # Environment overrides:
-#   KDIR          Path to existing asphalt-mainline checkout (default: ./src/asphalt-mainline)
+#   KDIR          Path to existing Linux 7.3.11 source tree (default: ./src/linux-7.3.11)
+#   KERNEL_URL    Mirror URL for linux-7.3.11.tar.xz
 #   ODIR          Out-of-tree kernel build directory (default: ./build/kernel)
 #   OUT           Output artifact directory (default: ./out)
 #   CROSS_COMPILE Cross-compiler prefix (default: aarch64-linux-gnu- on non-arm64 hosts)
@@ -11,10 +13,12 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/alghiffaryfa19/asphalt-mainline.git}"
-UPSTREAM_REV="6c58ad81297913ccb911dca5934354051d3ae483"
+KERNEL_VER="7.3.11"
+KERNEL_TARBALL="linux-${KERNEL_VER}.tar.xz"
+KERNEL_SHA256="8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e"
+KERNEL_URL="${KERNEL_URL:-https://cdn.kernel.org/pub/linux/kernel/v7.x/${KERNEL_TARBALL}}"
 
-KDIR="${KDIR:-$REPO_ROOT/src/asphalt-mainline}"
+KDIR="${KDIR:-$REPO_ROOT/src/linux-${KERNEL_VER}}"
 ODIR="${ODIR:-$REPO_ROOT/build/kernel}"
 OUT="${OUT:-$REPO_ROOT/out}"
 JOBS="${JOBS:-$(nproc)}"
@@ -26,31 +30,33 @@ else
   CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 fi
 
-if [[ ! -d "$KDIR/.git" ]]; then
-  echo "==> Fetching upstream asphalt-mainline ($UPSTREAM_REV)..."
+if [[ ! -d "$KDIR" ]]; then
   mkdir -p "$(dirname "$KDIR")"
-  git init "$KDIR"
-  git -C "$KDIR" remote add origin "$UPSTREAM_URL"
-  git -C "$KDIR" fetch --depth 1 origin "$UPSTREAM_REV"
-  git -C "$KDIR" checkout FETCH_HEAD
+  TAR_PATH="$(dirname "$KDIR")/${KERNEL_TARBALL}"
+  if [[ ! -f "$TAR_PATH" ]]; then
+    echo "==> Downloading official ${KERNEL_TARBALL}..."
+    curl -fL "$KERNEL_URL" -o "${TAR_PATH}.part"
+    mv "${TAR_PATH}.part" "$TAR_PATH"
+  fi
+  echo "==> Verifying SHA-256 of ${KERNEL_TARBALL}..."
+  echo "${KERNEL_SHA256}  ${TAR_PATH}" | sha256sum -c -
+  echo "==> Extracting ${KERNEL_TARBALL}..."
+  tar -xf "$TAR_PATH" -C "$(dirname "$KDIR")"
 fi
 
 if [[ "$SKIP_PATCH" != "1" ]]; then
-  if [[ -n "$(git -C "$KDIR" status --porcelain)" ]]; then
-    echo "ERROR: $KDIR has uncommitted changes. Use a clean checkout or set SKIP_PATCH=1." >&2
+  if [[ -f "$KDIR/.y700-patches-applied" ]]; then
+    echo "ERROR: $KDIR already has patches applied. Set SKIP_PATCH=1 or use a clean tree." >&2
     exit 1
   fi
   "$REPO_ROOT/scripts/apply-patches.sh" "$KDIR"
+  touch "$KDIR/.y700-patches-applied"
 fi
 
 mkdir -p "$ODIR" "$OUT"
 
-echo "==> Merging sm8475.config + configs/y700-asphalt.fragment..."
-cp "$KDIR/arch/arm64/configs/sm8475.config" "$ODIR/.config"
-KCONFIG_CONFIG="$ODIR/.config" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" \
-  "$KDIR/scripts/kconfig/merge_config.sh" -m -O "$ODIR" \
-  "$ODIR/.config" "$REPO_ROOT/configs/y700-asphalt.fragment"
-
+echo "==> Configuring kernel from configs/y700-asphalt.defconfig..."
+cp "$REPO_ROOT/configs/y700-asphalt.defconfig" "$ODIR/.config"
 make -C "$KDIR" O="$ODIR" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" olddefconfig
 
 echo "==> Building ARM64 Image, sm8475-lenovo-asphalt.dtb, and modules (-j$JOBS)..."

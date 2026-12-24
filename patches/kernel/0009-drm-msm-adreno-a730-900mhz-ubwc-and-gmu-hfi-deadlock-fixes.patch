@@ -1,0 +1,1015 @@
+From: CodeCodeV <dev@codecodev.com>
+Subject: [PATCH] drm/msm/a6xx: Adreno 730 900 MHz TURBO_L1, UBWC SP_NC_MODE_CNTL restore and GMU HFI/coredump deadlock fixes
+
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+index 90a0c7ffb..c6a27d006 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+@@ -1382,6 +1382,34 @@ static const uint32_t a7xx_pwrup_reglist_regs[] = {
+ 
+ DECLARE_ADRENO_REGLIST_LIST(a7xx_pwrup_reglist);
+ 
++/*
++ * Adreno 730 (Gen7.0.x) loses SP_NC_MODE_CNTL across preemption/power-up
++ * events and does not use a750_ifpc_reglist, so include SP_NC_MODE_CNTL in
++ * the static preemption/power-up restore list (matching downstream KGSL
++ * Gen7.0.x).
++ */
++static const uint32_t a730_pwrup_reglist_regs[] = {
++	REG_A6XX_UCHE_TRAP_BASE,
++	REG_A6XX_UCHE_TRAP_BASE + 1,
++	REG_A6XX_UCHE_WRITE_THRU_BASE,
++	REG_A6XX_UCHE_WRITE_THRU_BASE + 1,
++	REG_A6XX_UCHE_GMEM_RANGE_MIN,
++	REG_A6XX_UCHE_GMEM_RANGE_MIN + 1,
++	REG_A6XX_UCHE_GMEM_RANGE_MAX,
++	REG_A6XX_UCHE_GMEM_RANGE_MAX + 1,
++	REG_A6XX_UCHE_CACHE_WAYS,
++	REG_A6XX_UCHE_MODE_CNTL,
++	REG_A6XX_RB_NC_MODE_CNTL,
++	REG_A6XX_RB_CMP_DBG_ECO_CNTL,
++	REG_A6XX_SP_NC_MODE_CNTL,
++	REG_A6XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE,
++	REG_A6XX_UCHE_GBIF_GX_CONFIG,
++	REG_A6XX_UCHE_CLIENT_PF,
++	REG_A6XX_TPL1_DBG_ECO_CNTL1,
++};
++
++DECLARE_ADRENO_REGLIST_LIST(a730_pwrup_reglist);
++
+ /* Applicable for X185, A750 */
+ static const u32 a750_ifpc_reglist_regs[] = {
+ 	REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE(0),
+@@ -1494,7 +1522,7 @@ static const struct adreno_info a7xx_gpus[] = {
+ 		.a6xx = &(const struct a6xx_info) {
+ 			.hwcg = a730_hwcg,
+ 			.protect = &a730_protect,
+-			.pwrup_reglist = &a7xx_pwrup_reglist,
++			.pwrup_reglist = &a730_pwrup_reglist,
+ 			.dyn_pwrup_reglist = &a7xx_dyn_pwrup_reglist,
+ 			.gbif_cx = a640_gbif,
+ 			.gmu_cgc_mode = 0x00020000,
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index bd17c7bfa..1bef8644a 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -9,6 +9,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
++#include <linux/wait_bit.h>
+ #include <soc/qcom/cmd-db.h>
+ #include <soc/qcom/tcs.h>
+ #include <drm/drm_gem.h>
+@@ -19,6 +20,16 @@
+ #include "msm_gpu_trace.h"
+ #include "msm_mmu.h"
+ 
++#define A6XX_HFI_IRQ_MASK \
++	(A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT)
++
++#define A6XX_GMU_IRQ_MASK \
++	(A6XX_GMU_AO_HOST_INTERRUPT_STATUS_WDOG_BITE | \
++	 A6XX_GMU_AO_HOST_INTERRUPT_STATUS_HOST_AHB_BUS_ERROR | \
++	 A6XX_GMU_AO_HOST_INTERRUPT_STATUS_FENCE_ERR)
++
++#define A6XX_GMU_FAULT_CAPTURE_TIMEOUT_MS	2000
++
+ static void a6xx_gmu_fault(struct a6xx_gmu *gmu)
+ {
+ 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+@@ -26,7 +37,7 @@ static void a6xx_gmu_fault(struct a6xx_gmu *gmu)
+ 	struct msm_gpu *gpu = &adreno_gpu->base;
+ 
+ 	/* FIXME: add a banner here */
+-	gmu->hung = true;
++	WRITE_ONCE(gmu->hung, true);
+ 
+ 	/* Turn off the hangcheck timer while we are resetting */
+ 	timer_delete(&gpu->hangcheck_timer);
+@@ -62,9 +73,31 @@ static irqreturn_t a6xx_gmu_irq(int irq, void *data)
+ static irqreturn_t a6xx_hfi_irq(int irq, void *data)
+ {
+ 	struct a6xx_gmu *gmu = data;
+-	u32 status;
++	u32 raw, status;
++
++	/*
++	 * Only acknowledge and handle bits owned by this IRQ handler.
++	 * MSGQ and OOB ack bits are polled by their owners and must never
++	 * be cleared here.
++	 */
++	raw = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
++	status = raw & A6XX_HFI_IRQ_MASK;
++
++	if (!status) {
++		u32 mask = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK);
++		u32 unexpected = raw & ~mask & ~A6XX_HFI_IRQ_MASK;
++
++		if (unexpected) {
++			dev_warn_ratelimited(gmu->dev,
++				"Unexpected HFI IRQ: info=%#010x mask=%#010x\n",
++				raw, mask);
++			gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK,
++				  ~A6XX_HFI_IRQ_MASK);
++			gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK);
++		}
++		return IRQ_NONE;
++	}
+ 
+-	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+ 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
+ 
+ 	if (status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT) {
+@@ -83,6 +116,36 @@ bool a6xx_gmu_scales_bw(struct a6xx_gmu *gmu)
+ 	return a6xx_gpu->base.info->a6xx->bcms && gmu->nr_gpu_bws > 1;
+ }
+ 
++bool a6xx_gmu_wait_for_fault_capture(struct a6xx_gmu *gmu)
++{
++	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
++	struct msm_gpu *gpu = &a6xx_gpu->base.base;
++	int ret;
++
++	if (READ_ONCE(gmu->hung))
++		return false;
++
++	if (!test_bit(MSM_GPU_FAULT_CAPTURE_ACTIVE, &gpu->fault_capture_flags))
++		return false;
++
++	/*
++	 * We may have timed out because the GMU is temporarily wedged while
++	 * the SMMU is stalled taking a fault devcoredump. Wait boundedly for
++	 * the dump to finish before doing a single retry.
++	 */
++	ret = wait_on_bit_timeout(&gpu->fault_capture_flags,
++				  MSM_GPU_FAULT_CAPTURE_ACTIVE,
++				  TASK_UNINTERRUPTIBLE,
++				  msecs_to_jiffies(A6XX_GMU_FAULT_CAPTURE_TIMEOUT_MS));
++	if (ret) {
++		dev_err_ratelimited(gmu->dev,
++				    "Timed out waiting for fault coredump\n");
++		return false;
++	}
++
++	return !READ_ONCE(gmu->hung);
++}
++
+ bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu)
+ {
+ 	u32 val;
+@@ -427,26 +490,15 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ 		}
+ 	}
+ 
+-	/* Trigger the equested OOB operation */
+-	gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_SET, 1 << request);
++	/* Trigger the requested OOB operation */
++	gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_SET, BIT(request));
+ 
+-	do {
+-		/* Wait for the acknowledge interrupt */
++	/* Wait for the acknowledge interrupt */
++	ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
++		val & BIT(ack), 100, 10000);
++	if (ret && a6xx_gmu_wait_for_fault_capture(gmu))
+ 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
+-			val & (1 << ack), 100, 10000);
+-
+-		if (!ret)
+-			break;
+-
+-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
+-			break;
+-
+-		/* We may timeout because the GMU is temporarily wedged from
+-		 * pending faults from the GPU and we are taking a devcoredump.
+-		 * Wait until the MMU is resumed and try again.
+-		 */
+-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
+-	} while (true);
++			val & BIT(ack), 100, 10000);
+ 
+ 	if (ret)
+ 		DRM_DEV_ERROR(gmu->dev,
+@@ -455,7 +507,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ 				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+ 
+ 	/* Clear the acknowledge interrupt */
+-	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, 1 << ack);
++	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, BIT(ack));
+ 
+ 	return ret;
+ }
+@@ -481,7 +533,7 @@ void a6xx_gmu_clear_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ 	else
+ 		bit = a6xx_gmu_oob_bits[state].clear_new;
+ 
+-	gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_SET, 1 << bit);
++	gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_SET, BIT(bit));
+ }
+ 
+ /* Enable CPU control of SPTP power power collapse */
+@@ -1072,14 +1124,6 @@ static int a6xx_gmu_fw_start(struct a6xx_gmu *gmu, unsigned int state)
+ 	return 0;
+ }
+ 
+-#define A6XX_HFI_IRQ_MASK \
+-	(A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT)
+-
+-#define A6XX_GMU_IRQ_MASK \
+-	(A6XX_GMU_AO_HOST_INTERRUPT_STATUS_WDOG_BITE | \
+-	 A6XX_GMU_AO_HOST_INTERRUPT_STATUS_HOST_AHB_BUS_ERROR | \
+-	 A6XX_GMU_AO_HOST_INTERRUPT_STATUS_FENCE_ERR)
+-
+ static void a6xx_gmu_irq_disable(struct a6xx_gmu *gmu)
+ {
+ 	disable_irq(gmu->gmu_irq);
+@@ -1322,7 +1366,7 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
+ 	if (WARN(!gmu->initialized, "The GMU is not set up yet\n"))
+ 		return -EINVAL;
+ 
+-	gmu->hung = false;
++	WRITE_ONCE(gmu->hung, false);
+ 
+ 	/* Turn on the resources */
+ 	pm_runtime_get_sync(gmu->dev);
+@@ -1347,9 +1391,12 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
+ 	/* Set the bus quota to a reasonable value for boot */
+ 	a6xx_gmu_set_initial_bw(gpu, gmu);
+ 
+-	/* Enable the GMU interrupt */
++	/* Enable the GMU interrupt, keeping HFI masked during firmware boot */
+ 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR, ~0);
+ 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK, ~A6XX_GMU_IRQ_MASK);
++	gmu_read(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK);
++	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, ~0);
++	gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK);
+ 	enable_irq(gmu->gmu_irq);
+ 
+ 	/* Check to see if we are doing a cold or warm boot */
+@@ -1377,10 +1424,12 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
+ 
+ 	/*
+ 	 * Turn on the GMU firmware fault interrupt after we know the boot
+-	 * sequence is successful
++	 * sequence is successful. Mask first, then clear pending bits, and
++	 * flush posted writes before unmasking the IRQ at the GIC.
+ 	 */
+-	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, ~0);
+ 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, ~A6XX_HFI_IRQ_MASK);
++	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, ~0);
++	gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK);
+ 	enable_irq(gmu->hfi_irq);
+ 
+ 	/* Set the GPU to the current freq */
+@@ -1505,7 +1554,7 @@ int a6xx_gmu_stop(struct a6xx_gpu *a6xx_gpu)
+ 	 * Force the GMU off if we detected a hang, otherwise try to shut it
+ 	 * down gracefully
+ 	 */
+-	if (gmu->hung)
++	if (READ_ONCE(gmu->hung))
+ 		a6xx_gmu_force_off(gmu);
+ 	else
+ 		a6xx_gmu_shutdown(gmu);
+@@ -2131,7 +2180,7 @@ void a6xx_gmu_sysprof_setup(struct msm_gpu *gpu, bool force_on)
+ 	pm_runtime_put(&gpu->pdev->dev);
+ }
+ 
+-void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu)
++static void a6xx_gmu_destroy(struct a6xx_gpu *a6xx_gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+ 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
+@@ -2211,7 +2260,7 @@ static void __iomem *a6xx_gmu_get_mmio(struct platform_device *pdev, resource_si
+ 	return ret;
+ }
+ 
+-int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
++static int a6xx_gmu_wrapper_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ {
+ 	struct platform_device *pdev = of_find_device_by_node(node);
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+@@ -2264,7 +2313,8 @@ int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 		goto err_mmio;
+ 	}
+ 
+-	if (!device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME)) {
++	if (!device_link_add(gmu->dev, gmu->cxpd,
++			     DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS)) {
+ 		ret = -ENODEV;
+ 		goto detach_cxpd;
+ 	}
+@@ -2280,6 +2330,8 @@ int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 		goto err_mmio;
+ 	}
+ 
++	mutex_init(&gmu->lock);
++
+ 	gmu->initialized = true;
+ 
+ 	return 0;
+@@ -2297,7 +2349,7 @@ int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 	return ret;
+ }
+ 
+-int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
++static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ {
+ 	struct platform_device *pdev = of_find_device_by_node(node);
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+@@ -2450,7 +2502,8 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 		goto err_mmio;
+ 	}
+ 
+-	link = device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME);
++	link = device_link_add(gmu->dev, gmu->cxpd,
++			       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
+ 	if (!link) {
+ 		ret = -ENODEV;
+ 		goto detach_cxpd;
+@@ -2486,6 +2539,7 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 	/* Initialize RPMh */
+ 	a6xx_gmu_rpmh_init(gmu);
+ 
++	mutex_init(&gmu->lock);
+ 	gmu->initialized = true;
+ 
+ 	return 0;
+@@ -2515,3 +2569,64 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+ 
+ 	return ret;
+ }
++
++static int a6xx_gmu_bind(struct device *dev, struct device *master, void *data)
++{
++	int (*bind)(struct a6xx_gpu *gpu, struct device_node *node) = of_device_get_match_data(dev);
++	struct a6xx_gpu *a6xx_gpu = dev_get_drvdata(dev);
++
++	if (WARN_ON(!a6xx_gpu))
++		return -ENODEV;
++
++	return bind(a6xx_gpu, dev->of_node);
++}
++
++static void a6xx_gmu_unbind(struct device *dev, struct device *master, void *data)
++{
++	struct a6xx_gpu *a6xx_gpu = dev_get_drvdata(dev);
++
++	a6xx_gmu_destroy(a6xx_gpu);
++	dev_set_drvdata(dev, NULL);
++}
++
++static const struct component_ops a6xx_gmu_bind_ops = {
++	.bind   = a6xx_gmu_bind,
++	.unbind = a6xx_gmu_unbind,
++};
++
++static int a6xx_gmu_probe(struct platform_device *pdev)
++{
++	return component_add(&pdev->dev, &a6xx_gmu_bind_ops);
++}
++
++static void a6xx_gmu_remove(struct platform_device *pdev)
++{
++	component_del(&pdev->dev, &a6xx_gmu_bind_ops);
++}
++
++static const struct of_device_id a6xx_gmu_dt_match[] = {
++	{ .compatible = "qcom,adreno-gmu", .data = a6xx_gmu_pdev_bind },
++	{ .compatible = "qcom,adreno-rgmu", .data = a6xx_gmu_wrapper_pdev_bind },
++	{ .compatible = "qcom,adreno-gmu-wrapper", .data = a6xx_gmu_wrapper_pdev_bind },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, a6xx_gmu_dt_match);
++
++static struct platform_driver adreno_gmu_driver = {
++	.probe = a6xx_gmu_probe,
++	.remove = a6xx_gmu_remove,
++	.driver = {
++		.name = "adreno_gmu",
++		.of_match_table = a6xx_gmu_dt_match,
++	},
++};
++
++void __init adreno_gmu_register(void)
++{
++	platform_driver_register(&adreno_gmu_driver);
++}
++
++void __exit adreno_gmu_unregister(void)
++{
++	platform_driver_unregister(&adreno_gmu_driver);
++}
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+index ba83ae1d4..2309bcd8e 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -241,5 +241,6 @@ bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu);
+ bool a6xx_gmu_scales_bw(struct a6xx_gmu *gmu);
+ void a6xx_sptprac_disable(struct a6xx_gmu *gmu);
+ int a6xx_sptprac_enable(struct a6xx_gmu *gmu);
++bool a6xx_gmu_wait_for_fault_capture(struct a6xx_gmu *gmu);
+ 
+ #endif
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 71b22d341..0e9278c5c 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/devfreq.h>
++#include <linux/of_platform.h>
+ #include <linux/pm_domain.h>
+ #include <linux/soc/qcom/llcc-qcom.h>
+ 
+@@ -748,6 +749,7 @@ static void a6xx_set_cp_protect(struct msm_gpu *gpu)
+ static void a6xx_set_ubwc_config(struct msm_gpu *gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
++	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
+ 	const struct qcom_ubwc_cfg_data *cfg = adreno_gpu->ubwc_config;
+ 	/*
+ 	 * We subtract 13 from the highest bank bit (13 is the minimum value
+@@ -764,6 +766,7 @@ static void a6xx_set_ubwc_config(struct msm_gpu *gpu)
+ 	u8 uavflagprd_inv = 0;
+ 	u32 hbb_hi = hbb >> 2;
+ 	u32 hbb_lo = hbb & 3;
++	u32 sp_nc_mode_cntl;
+ 
+ 	if (adreno_is_a650_family(adreno_gpu) || adreno_is_a7xx(adreno_gpu))
+ 		uavflagprd_inv = 2;
+@@ -782,11 +785,13 @@ static void a6xx_set_ubwc_config(struct msm_gpu *gpu)
+ 		  min_acc_len_64b << 3 |
+ 		  hbb_lo << 1 | ubwc_mode);
+ 
+-	gpu_write(gpu, REG_A6XX_SP_NC_MODE_CNTL,
+-		  level2_swizzling_dis << 12 | hbb_hi << 10 |
+-		  uavflagprd_inv << 4 |
+-		  min_acc_len_64b << 3 |
+-		  hbb_lo << 1 | ubwc_mode);
++	sp_nc_mode_cntl = level2_swizzling_dis << 12 | hbb_hi << 10 |
++			  uavflagprd_inv << 4 |
++			  min_acc_len_64b << 3 |
++			  hbb_lo << 1 | ubwc_mode;
++	a6xx_gpu->sp_nc_mode_cntl = sp_nc_mode_cntl;
++
++	gpu_write(gpu, REG_A6XX_SP_NC_MODE_CNTL, sp_nc_mode_cntl);
+ 
+ 	if (adreno_is_a7xx(adreno_gpu)) {
+ 		for (u32 pipe_id = PIPE_BR; pipe_id <= PIPE_BV; pipe_id++) {
+@@ -838,8 +843,23 @@ static void a7xx_patch_pwrup_reglist(struct msm_gpu *gpu)
+ 	lock->preemption_list_len = reglist->count;
+ 
+ 	for (i = 0; i < reglist->count; i++) {
++		u32 val = gpu_read(gpu, reglist->regs[i]);
++
++		if (reglist->regs[i] == REG_A6XX_SP_NC_MODE_CNTL) {
++			if (val != a6xx_gpu->sp_nc_mode_cntl) {
++				dev_warn_once(gpu->dev->dev,
++					"SP_NC_MODE_CNTL readback 0x%08x != expected 0x%08x; overriding pwrup_reglist\n",
++					val, a6xx_gpu->sp_nc_mode_cntl);
++				val = a6xx_gpu->sp_nc_mode_cntl;
++			} else {
++				dev_info_once(gpu->dev->dev,
++					"SP_NC_MODE_CNTL pwrup_reglist captured 0x%08x\n",
++					val);
++			}
++		}
++
+ 		*dest++ = reglist->regs[i];
+-		*dest++ = gpu_read(gpu, reglist->regs[i]);
++		*dest++ = val;
+ 	}
+ 
+ 	/*
+@@ -1236,6 +1256,13 @@ static int hw_init(struct msm_gpu *gpu)
+ 		gpu_write(gpu, REG_A6XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL, 0x1);
+ 	}
+ 
++	/*
++	 * Program UBWC/NC_MODE_CNTL before enabling hardware clock gating so
++	 * clock-gated SP/USPTP blocks do not drop AHB register writes
++	 * (matching downstream KGSL Gen7 init ordering).
++	 */
++	a6xx_set_ubwc_config(gpu);
++
+ 	/* enable hardware clockgating */
+ 	a6xx_set_hwcg(gpu, true);
+ 
+@@ -1341,8 +1368,6 @@ static int hw_init(struct msm_gpu *gpu)
+ 	/* Select CP0 to always count cycles */
+ 	gpu_write(gpu, REG_A6XX_CP_PERFCTR_CP_SEL(0), PERF_CP_ALWAYS_COUNT);
+ 
+-	a6xx_set_ubwc_config(gpu);
+-
+ 	/* Enable fault detection */
+ 	if (adreno_is_a612(adreno_gpu) ||
+ 	    adreno_is_a722(adreno_gpu) ||
+@@ -2329,8 +2354,6 @@ static void a6xx_destroy(struct msm_gpu *gpu)
+ 
+ 	a6xx_llc_slices_destroy(a6xx_gpu);
+ 
+-	a6xx_gmu_remove(a6xx_gpu);
+-
+ 	adreno_gpu_cleanup(adreno_gpu);
+ 
+ 	kfree(a6xx_gpu);
+@@ -2707,16 +2730,13 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
+ 		gpu->num_perfcntr_groups = a8xx_num_perfcntr_groups;
+ 	}
+ 
+-	mutex_init(&a6xx_gpu->gmu.lock);
+ 	spin_lock_init(&a6xx_gpu->aperture_lock);
+ 
+ 	adreno_gpu->registers = NULL;
+ 
+-	/* Check if there is a GMU phandle and set it up */
+ 	struct device_node *node __free(device_node) =
+ 		of_parse_phandle(pdev->dev.of_node, "qcom,gmu", 0);
+-	/* FIXME: How do we gracefully handle this? */
+-	BUG_ON(!node);
++	WARN_ON(!node);
+ 
+ 	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node, "qcom,adreno-gmu-wrapper");
+ 
+@@ -2771,15 +2791,6 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
+ 	if (adreno_is_a618(adreno_gpu) || adreno_is_7c3(adreno_gpu))
+ 		priv->gpu_clamp_to_idle = true;
+ 
+-	if (adreno_has_gmu_wrapper(adreno_gpu) || adreno_has_rgmu(adreno_gpu))
+-		ret = a6xx_gmu_wrapper_init(a6xx_gpu, node);
+-	else
+-		ret = a6xx_gmu_init(a6xx_gpu, node);
+-	if (ret) {
+-		a6xx_destroy(&(a6xx_gpu->base.base));
+-		return ERR_PTR(ret);
+-	}
+-
+ 	adreno_gpu->uche_trap_base = 0x1fffffffff000ull;
+ 
+ 	msm_mmu_set_fault_handler(to_msm_vm(gpu->vm)->mmu, gpu,
+@@ -2795,6 +2806,12 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
+ 	/* Set up the preemption specific bits and pieces for each ringbuffer */
+ 	a6xx_preempt_init(gpu);
+ 
++	struct platform_device *gmu_pdev = of_find_device_by_node(node);
++	if (gmu_pdev) {
++		platform_set_drvdata(gmu_pdev, a6xx_gpu);
++		put_device(&gmu_pdev->dev);
++	}
++
+ 	return gpu;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+index 500662d19..ca5e68edf 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+@@ -122,6 +122,7 @@ struct a6xx_gpu {
+ 	spinlock_t aperture_lock;
+ 
+ 	u32 slice_mask;
++	u32 sp_nc_mode_cntl;
+ };
+ 
+ #define to_a6xx_gpu(x) container_of(x, struct a6xx_gpu, base)
+@@ -278,9 +279,6 @@ bool a6xx_gmu_isidle(struct a6xx_gmu *gmu);
+ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
+ void a6xx_gmu_clear_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
+ 
+-int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
+-int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
+-void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu);
+ void a6xx_gmu_sysprof_setup(struct msm_gpu *gpu, bool force_on);
+ 
+ void a6xx_preempt_init(struct msm_gpu *gpu);
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+index a754af54b..fce7a747d 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -1,7 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (c) 2017-2018 The Linux Foundation. All rights reserved. */
+ 
+-#include <linux/completion.h>
+ #include <linux/circ_buf.h>
+ #include <linux/list.h>
+ 
+@@ -112,30 +111,25 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
+ {
+ 	int ret;
+ 	u32 val;
+-	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+ 
+-	do {
+-		/* Wait for a response */
++	/* Wait for a response */
++	ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
++		val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ, 100, 1000000);
++	if (ret && a6xx_gmu_wait_for_fault_capture(gmu))
+ 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
+ 			val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ, 100, 1000000);
+ 
+-		if (!ret)
+-			break;
+-
+-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
+-			break;
+-
+-		/* We may timeout because the GMU is temporarily wedged from
+-		 * pending faults from the GPU and we are taking a devcoredump.
+-		 * Wait until the MMU is resumed and try again.
+-		 */
+-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
+-	} while (true);
+-
+ 	if (ret) {
++		struct a6xx_hfi_queue *resp_q = &gmu->queues[HFI_RESPONSE_QUEUE];
++		struct a6xx_hfi_queue_header *hdr = resp_q->header;
++
+ 		DRM_DEV_ERROR(gmu->dev,
+-			"Message %s id %d timed out waiting for response\n",
+-			a6xx_hfi_msg_id[id], seqnum);
++			"Message %s id %d timed out waiting for response (info=%#010x mask=%#010x rptr=%u wptr=%u)\n",
++			a6xx_hfi_msg_id[id], seqnum,
++			gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO),
++			gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK),
++			hdr ? READ_ONCE(hdr->read_index) : 0,
++			hdr ? READ_ONCE(hdr->write_index) : 0);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 05c77fe27..9c1816d67 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -271,21 +271,26 @@ static const struct component_ops a3xx_ops = {
+ 
+ static int adreno_probe(struct platform_device *pdev)
+ {
+-	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon") ||
+-	    msm_gpu_no_components())
+-		return msm_gpu_probe(pdev, &a3xx_ops);
++	int ret;
++
++	if (msm_gpu_use_separate_drm_dev(pdev)) {
++		ret = msm_gpu_probe(pdev);
++		if (ret)
++			return ret;
++	}
+ 
+-	return component_add(&pdev->dev, &a3xx_ops);
++	ret = component_add(&pdev->dev, &a3xx_ops);
++	if (ret && msm_gpu_use_separate_drm_dev(pdev))
++		msm_gpu_remove(pdev);
++
++	return ret;
+ }
+ 
+ static void adreno_remove(struct platform_device *pdev)
+ {
+-	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+-
+-	if (priv->kms_init)
+-		component_del(&pdev->dev, &a3xx_ops);
+-	else
+-		msm_gpu_remove(pdev, &a3xx_ops);
++	component_del(&pdev->dev, &a3xx_ops);
++	if (msm_gpu_use_separate_drm_dev(pdev))
++		msm_gpu_remove(pdev);
+ }
+ 
+ static void adreno_shutdown(struct platform_device *pdev)
+@@ -422,6 +427,7 @@ void __init adreno_register(void)
+ 		return;
+ 
+ 	platform_driver_register(&adreno_driver);
++	adreno_gmu_register();
+ }
+ 
+ void __exit adreno_unregister(void)
+@@ -429,5 +435,6 @@ void __exit adreno_unregister(void)
+ 	if (skip_gpu)
+ 		return;
+ 
++	adreno_gmu_unregister();
+ 	platform_driver_unregister(&adreno_driver);
+ }
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+index f7882bb80..0e299d414 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -284,7 +284,6 @@ int adreno_fault_handler(struct msm_gpu *gpu, unsigned long iova, int flags,
+ 			 struct adreno_smmu_fault_info *info, const char *block,
+ 			 u32 scratch[4])
+ {
+-	struct adreno_gpu *adreno_gpu = container_of(gpu, struct adreno_gpu, base);
+ 	struct msm_drm_private *priv = gpu->dev->dev_private;
+ 	struct msm_mmu *mmu = to_msm_vm(gpu->vm)->mmu;
+ 	const char *type = "UNKNOWN";
+@@ -334,14 +333,6 @@ int adreno_fault_handler(struct msm_gpu *gpu, unsigned long iova, int flags,
+ 	if (do_devcoredump) {
+ 		struct msm_gpu_fault_info fault_info = {};
+ 
+-		/* Turn off the hangcheck timer to keep it from bothering us */
+-		timer_delete(&gpu->hangcheck_timer);
+-
+-		/* Let any concurrent GMU transactions know that the MMU may be
+-		 * blocked for a while and they should wait on us.
+-		 */
+-		reinit_completion(&adreno_gpu->fault_coredump_done);
+-
+ 		fault_info.ttbr0 = info->ttbr0;
+ 		fault_info.iova  = iova;
+ 		fault_info.flags = flags;
+@@ -349,8 +340,6 @@ int adreno_fault_handler(struct msm_gpu *gpu, unsigned long iova, int flags,
+ 		fault_info.block = block;
+ 
+ 		msm_gpu_fault_crashstate_capture(gpu, &fault_info);
+-
+-		complete_all(&adreno_gpu->fault_coredump_done);
+ 	}
+ 
+ 	return 0;
+@@ -1244,9 +1233,6 @@ int adreno_gpu_init(struct drm_device *drm, struct platform_device *pdev,
+ 	if (ret)
+ 		return ret;
+ 
+-	init_completion(&adreno_gpu->fault_coredump_done);
+-	complete_all(&adreno_gpu->fault_coredump_done);
+-
+ 	pm_runtime_set_autosuspend_delay(dev,
+ 		adreno_gpu->info->inactive_period);
+ 	pm_runtime_use_autosuspend(dev);
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.h b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+index e0d0043cd..857076b94 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+@@ -209,8 +209,6 @@ struct adreno_gpu {
+ 	uint16_t speedbin;
+ 	const struct adreno_gpu_funcs *funcs;
+ 
+-	struct completion fault_coredump_done;
+-
+ 	/* interesting register offsets to dump: */
+ 	const unsigned int *registers;
+ 
+@@ -654,7 +652,8 @@ int adreno_gpu_state_get(struct msm_gpu *gpu, struct msm_gpu_state *state);
+ int adreno_gpu_state_put(struct msm_gpu_state *state);
+ void adreno_show_object(struct drm_printer *p, void **ptr, int len,
+ 		bool *encoded);
+-
++void adreno_gmu_register(void);
++void adreno_gmu_unregister(void);
+ /*
+  * Common helper function to initialize the default address space for arm-smmu
+  * attached targets
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index 0227f46a4..aaa6b968b 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -61,9 +61,12 @@ module_param(separate_gpu_kms, bool, 0400);
+ DECLARE_FAULT_ATTR(fail_gem_alloc);
+ DECLARE_FAULT_ATTR(fail_gem_iova);
+ 
+-bool msm_gpu_no_components(void)
++bool msm_gpu_use_separate_drm_dev(struct platform_device *pdev)
+ {
+-	return separate_gpu_kms;
++	if (!pdev)
++		return separate_gpu_kms;
++
++	return of_device_is_compatible(pdev->dev.of_node, "amd,imageon") || separate_gpu_kms;
+ }
+ 
+ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_ops)
+@@ -1024,7 +1027,7 @@ static const struct of_device_id msm_gpu_match[] = {
+ static int add_gpu_components(struct device *dev,
+ 			      struct component_match **matchptr)
+ {
+-	struct device_node *np;
++	struct device_node *np, *gmu_np;
+ 
+ 	np = of_find_matching_node(NULL, msm_gpu_match);
+ 	if (!np)
+@@ -1033,6 +1036,11 @@ static int add_gpu_components(struct device *dev,
+ 	if (of_device_is_available(np) && adreno_has_gpu(np))
+ 		drm_of_component_match_add(dev, matchptr, component_compare_of, np);
+ 
++	gmu_np = of_parse_phandle(np, "qcom,gmu", 0);
++	if (of_device_is_available(gmu_np))
++		drm_of_component_match_add(dev, matchptr, component_compare_of, gmu_np);
++
++	of_node_put(gmu_np);
+ 	of_node_put(np);
+ 
+ 	return 0;
+@@ -1041,7 +1049,7 @@ static int add_gpu_components(struct device *dev,
+ static int msm_drm_bind(struct device *dev)
+ {
+ 	return msm_drm_init(dev,
+-			    msm_gpu_no_components() ?
++			    msm_gpu_use_separate_drm_dev(NULL) ?
+ 				    &msm_kms_driver :
+ 				    &msm_driver,
+ 			    NULL);
+@@ -1080,7 +1088,7 @@ int msm_drv_probe(struct device *master_dev,
+ 			return ret;
+ 	}
+ 
+-	if (!msm_gpu_no_components()) {
++	if (!msm_gpu_use_separate_drm_dev(NULL)) {
+ 		ret = add_gpu_components(master_dev, &match);
+ 		if (ret)
+ 			return ret;
+@@ -1100,10 +1108,25 @@ int msm_drv_probe(struct device *master_dev,
+ 	return 0;
+ }
+ 
+-int msm_gpu_probe(struct platform_device *pdev,
+-		  const struct component_ops *ops)
++static int msm_gpu_drm_bind(struct device *dev)
++{
++	return msm_drm_init(dev, &msm_gpu_driver, NULL);
++}
++
++static void msm_gpu_drm_unbind(struct device *dev)
++{
++	msm_drm_uninit(dev, NULL);
++}
++
++static const struct component_master_ops msm_gpu_drm_ops = {
++	.bind = msm_gpu_drm_bind,
++	.unbind = msm_gpu_drm_unbind,
++};
++
++int msm_gpu_probe(struct platform_device *pdev)
+ {
+ 	struct msm_drm_private *priv;
++	struct component_match *match = NULL;
+ 	int ret;
+ 
+ 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+@@ -1119,13 +1142,17 @@ int msm_gpu_probe(struct platform_device *pdev,
+ 	if (ret)
+ 		return ret;
+ 
+-	return msm_drm_init(&pdev->dev, &msm_gpu_driver, ops);
++	ret = add_gpu_components(&pdev->dev, &match);
++	if (ret)
++		return ret;
++
++	return component_master_add_with_match(&pdev->dev, &msm_gpu_drm_ops,
++					       match);
+ }
+ 
+-void msm_gpu_remove(struct platform_device *pdev,
+-		    const struct component_ops *ops)
++void msm_gpu_remove(struct platform_device *pdev)
+ {
+-	msm_drm_uninit(&pdev->dev, ops);
++	component_master_del(&pdev->dev, &msm_gpu_drm_ops);
+ }
+ 
+ static int __init msm_drm_register(void)
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index eb4bbae85..4fc9e61c7 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -523,10 +523,8 @@ extern const struct component_master_ops msm_drm_ops;
+ int msm_kms_pm_prepare(struct device *dev);
+ void msm_kms_pm_complete(struct device *dev);
+ 
+-int msm_gpu_probe(struct platform_device *pdev,
+-		  const struct component_ops *ops);
+-void msm_gpu_remove(struct platform_device *pdev,
+-		    const struct component_ops *ops);
++int msm_gpu_probe(struct platform_device *pdev);
++void msm_gpu_remove(struct platform_device *pdev);
+ int msm_drv_probe(struct device *dev,
+ 	int (*kms_init)(struct drm_device *dev),
+ 	struct msm_kms *kms);
+@@ -534,6 +532,6 @@ void msm_kms_shutdown(struct platform_device *pdev);
+ 
+ bool msm_disp_drv_should_bind(struct device *dev, bool dpu_driver);
+ 
+-bool msm_gpu_no_components(void);
++bool msm_gpu_use_separate_drm_dev(struct platform_device *pdev);
+ 
+ #endif /* __MSM_DRV_H__ */
+diff --git a/drivers/gpu/drm/msm/msm_gpu.c b/drivers/gpu/drm/msm/msm_gpu.c
+index 0c2c35636..a43d6ba6d 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -18,6 +18,7 @@
+ #include <linux/sched/task.h>
+ #include <linux/sched/mm.h>
+ #include <linux/utsname.h>
++#include <linux/wait_bit.h>
+ 
+ /*
+  * Power Management:
+@@ -590,18 +591,51 @@ static void recover_worker(struct kthread_work *work)
+ 	msm_gpu_retire(gpu);
+ }
+ 
++static void hangcheck_timer_reset(struct msm_gpu *gpu);
++
+ void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_info *fault_info)
+ {
+ 	struct msm_gem_submit *submit;
+-	struct msm_ringbuffer *cur_ring = gpu->funcs->active_ring(gpu);
++	struct msm_ringbuffer *cur_ring;
+ 	char *comm = NULL, *cmd = NULL;
+ 	unsigned int noreclaim_flag;
++	bool rearm_hangcheck;
+ 
+-	mutex_lock(&gpu->lock);
++	/*
++	 * Called from the threaded SMMU fault handler while the SMMU may be
++	 * stalled on fault. Never block on gpu->lock here: if recovery or a
++	 * submit already holds gpu->lock and is waiting on the GMU (or
++	 * collapsing power), blocking here would keep the SMMU stalled and
++	 * deadlock against GMU waits or leave SMMU unpowered on return.
++	 */
++	if (!mutex_trylock(&gpu->lock))
++		return;
+ 
+-	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
++	if (gpu->crashstate)
++		goto out_unlock;
++
++	/*
++	 * Never initiate synchronous runtime PM resume/suspend from the
++	 * stalled SMMU fault handler, which would send GMU HFI/OOB requests
++	 * while the SMMU is stalled.
++	 */
++	if (pm_runtime_get_if_active(&gpu->pdev->dev) <= 0)
++		goto out_unlock;
++
++	cur_ring = gpu->funcs->active_ring(gpu);
++	submit = cur_ring ? find_submit(cur_ring, cur_ring->memptrs->fence + 1) : NULL;
+ 	if (submit && submit->fault_dumped)
+-		goto resume_smmu;
++		goto out_pm_put;
++
++	/*
++	 * Advertise active fault capture only after we hold gpu->lock and have
++	 * confirmed we will actually dump state, so concurrent GMU transactions
++	 * can wait boundedly for the SMMU to unstall.
++	 */
++	set_bit(MSM_GPU_FAULT_CAPTURE_ACTIVE, &gpu->fault_capture_flags);
++
++	/* Turn off the hangcheck timer only while we capture the fault state */
++	rearm_hangcheck = timer_delete(&gpu->hangcheck_timer);
+ 
+ 	noreclaim_flag = memalloc_noreclaim_save();
+ 
+@@ -616,16 +650,23 @@ void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_
+ 	}
+ 
+ 	/* Record the crash state */
+-	pm_runtime_get_sync(&gpu->pdev->dev);
+ 	msm_gpu_crashstate_capture(gpu, submit, fault_info, comm, cmd);
+-	pm_runtime_put_sync(&gpu->pdev->dev);
+ 
+ 	memalloc_noreclaim_restore(noreclaim_flag);
+ 
+ 	kfree(cmd);
+ 	kfree(comm);
+ 
+-resume_smmu:
++	clear_and_wake_up_bit(MSM_GPU_FAULT_CAPTURE_ACTIVE,
++			      &gpu->fault_capture_flags);
++
++	if (rearm_hangcheck)
++		hangcheck_timer_reset(gpu);
++
++out_pm_put:
++	pm_runtime_put(&gpu->pdev->dev);
++
++out_unlock:
+ 	mutex_unlock(&gpu->lock);
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+index bc5b31eb1..9229b3c74 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -258,6 +258,13 @@ struct msm_gpu {
+ 
+ 	struct msm_gpu_state *crashstate;
+ 
++	/*
++	 * Flags tracking active fault-time crashstate capture while the SMMU
++	 * may be stalled, so concurrent GMU transactions can wait boundedly.
++	 */
++#define MSM_GPU_FAULT_CAPTURE_ACTIVE	0
++	unsigned long fault_capture_flags;
++
+ 	/* True if the hardware supports expanded apriv (a650 and newer) */
+ 	bool hw_apriv;
+ 

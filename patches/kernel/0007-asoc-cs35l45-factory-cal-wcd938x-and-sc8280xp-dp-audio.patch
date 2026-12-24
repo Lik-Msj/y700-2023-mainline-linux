@@ -1,13 +1,9 @@
 From: CodeCodeV <dev@codecodev.com>
-Subject: [PATCH] ASoC: cs35l45 / wcd-common / sc8280xp: persist factory cal & guard SoundWire IRQ
-
-Reapply factory speaker impedance calibration across CS35L45A hardware
-hibernate, guard NULL regmap/IRQ in WCD938x SoundWire interrupt handler, and
-align sc8280xp machine links.
+Subject: [PATCH] ASoC: cs35l45 / wcd938x / sc8280xp: factory calibration persistence, IRQ guard and DP audio
 
 ---
 diff --git a/sound/soc/codecs/cs35l45.c b/sound/soc/codecs/cs35l45.c
-index 005a4379b..16ec2dfea 100644
+index a032bb23b..16ec2dfea 100644
 --- a/sound/soc/codecs/cs35l45.c
 +++ b/sound/soc/codecs/cs35l45.c
 @@ -11,6 +11,8 @@
@@ -180,7 +176,22 @@ index 005a4379b..16ec2dfea 100644
  static int cs35l45_dsp_audio_ev(struct snd_soc_dapm_widget *w,
  				struct snd_kcontrol *kcontrol, int event)
  {
-@@ -1473,6 +1613,10 @@ int cs35l45_probe(struct cs35l45_private *cs35l45)
+@@ -1349,9 +1489,13 @@ static const struct cs_dsp_region cs35l45_dsp1_regions[] = {
+ static int cs35l45_dsp_init(struct cs35l45_private *cs35l45)
+ {
+ 	struct wm_adsp *dsp = &cs35l45->dsp;
++	const char *part;
+ 	int ret;
+ 
+-	dsp->part = "cs35l45";
++	/* Boards with separate speaker coefficients use a distinct DSP prefix. */
++	if (device_property_read_string(cs35l45->dev, "cirrus,dsp-part-name", &part))
++		part = "cs35l45";
++	dsp->part = part;
+ 	dsp->fw = 9; /* 9 is WM_ADSP_FW_SPK_PROT in wm_adsp.c */
+ 	dsp->toggle_preload = true;
+ 	dsp->cs_dsp.num = 1;
+@@ -1469,6 +1613,10 @@ int cs35l45_probe(struct cs35l45_private *cs35l45)
  	if (ret < 0)
  		goto err_dsp;
  
@@ -191,7 +202,7 @@ index 005a4379b..16ec2dfea 100644
  	pm_runtime_put_autosuspend(cs35l45->dev);
  
  	return 0;
-@@ -1514,6 +1658,7 @@ EXPORT_GPL_DEV_PM_OPS(cs35l45_pm_ops) = {
+@@ -1510,6 +1658,7 @@ EXPORT_GPL_DEV_PM_OPS(cs35l45_pm_ops) = {
  	NOIRQ_SYSTEM_SLEEP_PM_OPS(cs35l45_sys_suspend_noirq, cs35l45_sys_resume_noirq)
  };
  
@@ -277,24 +288,95 @@ index e5ad36841..5639aa6b3 100644
  	pdev->prop.simple_clk_stop_capable = true;
  	if (wcd->is_tx) {
 diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
-index 43b18a2f1..dcf0ccd79 100644
+index 4d48e1012..dcf0ccd79 100644
 --- a/sound/soc/qcom/sc8280xp.c
 +++ b/sound/soc/qcom/sc8280xp.c
-@@ -61,6 +61,9 @@ static const struct snd_soc_dapm_widget max98090_dapm_widgets[] = {
- static const struct snd_soc_dapm_widget y700_dapm_widgets[] = {
- 	SND_SOC_DAPM_SPK("Speaker Left", NULL),
- 	SND_SOC_DAPM_SPK("Speaker Right", NULL),
+@@ -58,6 +58,14 @@ static const struct snd_soc_dapm_widget max98090_dapm_widgets[] = {
+ 	SND_SOC_DAPM_SPK("Speaker", NULL),
+ };
+ 
++static const struct snd_soc_dapm_widget y700_dapm_widgets[] = {
++	SND_SOC_DAPM_SPK("Speaker Left", NULL),
++	SND_SOC_DAPM_SPK("Speaker Right", NULL),
 +	SND_SOC_DAPM_HP("Headphone Jack", NULL),
 +	SND_SOC_DAPM_MIC("Mic Jack", NULL),
 +	SND_SOC_DAPM_SPK("DP0 Jack", NULL),
++};
++
+ struct qcom_snd_soc_common {
+ 	const char *driver_name;
+ 	const struct snd_soc_dapm_widget *dapm_widgets;
+@@ -248,12 +256,13 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
+ 				  struct snd_pcm_hw_params *params)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+-	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	struct snd_soc_dai *codec_dai;
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	int mclk_freq = sc8280xp_get_mclk_freq(params);
+ 	int bclk_freq = sc8280xp_get_bclk_freq(params);
+ 	int ret;
++	int i;
+ 
+ 	switch (cpu_dai->id) {
+ 	case PRIMARY_MI2S_RX ... QUATERNARY_MI2S_TX:
+@@ -265,10 +274,12 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
+ 			return ret;
+ 
+ 		if (data->priv->codec_dai_fmt) {
+-			ret = snd_soc_dai_set_fmt(codec_dai,
++			for_each_rtd_codec_dais(rtd, i, codec_dai) {
++				ret = snd_soc_dai_set_fmt(codec_dai,
+ 						  data->priv->codec_dai_fmt);
+-			if (ret && ret != -ENOTSUPP)
+-				return ret;
++				if (ret && ret != -ENOTSUPP)
++					return ret;
++			}
+ 		}
+ 
+ 		if (data->priv->mi2s_mclk_enable) {
+@@ -288,11 +299,12 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
+ 		}
+ 
+ 		if (data->priv->codec_sysclk_set) {
+-			ret = snd_soc_dai_set_sysclk(codec_dai,
+-						     0, mclk_freq,
++			for_each_rtd_codec_dais(rtd, i, codec_dai) {
++				ret = snd_soc_dai_set_sysclk(codec_dai, 0, mclk_freq,
+ 						     SND_SOC_CLOCK_IN);
+-			if (ret && ret != -ENOTSUPP)
+-				return ret;
++				if (ret && ret != -ENOTSUPP)
++					return ret;
++			}
+ 		}
+ 		break;
+ 	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
+@@ -518,6 +530,17 @@ static const struct qcom_snd_soc_common sm8450_priv_data = {
+ 			 SND_SOC_DAIFMT_I2S,
  };
  
- struct qcom_snd_soc_common {
-@@ -531,6 +534,7 @@ static const struct qcom_snd_soc_common y700_priv_data = {
- 	.driver_name = "sm8475",
- 	.dapm_widgets = y700_dapm_widgets,
- 	.num_dapm_widgets = ARRAY_SIZE(y700_dapm_widgets),
++static const struct qcom_snd_soc_common y700_priv_data = {
++	.driver_name = "sm8475",
++	.dapm_widgets = y700_dapm_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(y700_dapm_widgets),
 +	.wcd_jack = true,
- 	.mi2s_bclk_enable = true,
- 	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
- 			 SND_SOC_DAIFMT_NB_NF |
++	.mi2s_bclk_enable = true,
++	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
++			 SND_SOC_DAIFMT_NB_NF |
++			 SND_SOC_DAIFMT_I2S,
++};
++
+ static const struct qcom_snd_soc_common sm8475_priv_data = {
+ 	.driver_name = "sm8475",
+ 	.dapm_widgets = sc8280xp_dapm_widgets,
+@@ -559,6 +582,7 @@ static const struct qcom_snd_soc_common sm8750_priv_data = {
+ };
+ 
+ static const struct of_device_id snd_sc8280xp_dt_match[] = {
++	{ .compatible = "lenovo,y700-sndcard", .data = &y700_priv_data },
+ 	{ .compatible = "ayaneo,pocket-s2-sndcard", .data = &ayaneo_ps2_priv_data },
+ 	{ .compatible = "qcom,eliza-sndcard", .data = &eliza_priv_data },
+ 	{ .compatible = "qcom,hawi-sndcard", .data = &hawi_priv_data },

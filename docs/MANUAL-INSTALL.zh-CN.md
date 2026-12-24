@@ -113,9 +113,9 @@ sudo cp -a out/modules/lib/modules/* /mnt/y700-root/lib/modules/
 
 ### 3.4 建议的运行时调优
 
-- **GTK4 窗口缩放防闪烁**：在 `/etc/environment` 写入 `TU_DEBUG=flushall`，规避 Adreno 730 Turnip 下 GTK4 动态缩放切分闪烁。
+- **Adreno 730 GTK4 与 Turnip**：在 Linux `7.3.11` + `patches/kernel/0009` + Mesa `26.2.4` 环境下，**已无需再设置全局 `TU_DEBUG=flushall`**（实测无 GTK4 文字残影，可释放完整 Turnip Vulkan 性能）。
 - **WCN6855 PCIe ASPM**：通过 udev 规则或 systemd 服务关闭 WCN6855 PCIe 链路的 `L1.1`/`L1.2` 子状态，消除内核 PCIe 可纠正告警。
-- **时钟同步**：`pmk8350_rtc` 在 HLOS 侧只读，保持 `systemd-timesyncd` 启用即可自动联网校时。
+- **硬件可写 RTC**：`pmk8350_rtc` 已通过 `pmk8350_sdam_2@0x74` 持久保存 4 字节时钟偏移，冷重启 `t=0.21s` 即自动还原真实时间；保持 `systemd-timesyncd` 启用即可自动完成首次写入与漂移校准。
 
 ---
 

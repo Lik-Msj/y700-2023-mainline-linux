@@ -2,7 +2,7 @@
 
 English | [简体中文](TUNING-NOTES.zh-CN.md)
 
-These notes document practical low-level runtime settings verified on physical **Lenovo Legion Y700 (2023 / `TB320FC`)** hardware running Linux `7.3.0-rc3`, Ubuntu 26.04.1 LTS ARM64 (GNOME 50.1 Wayland), and Mesa `26.2.4` Turnip. They complement the DIY bring-up steps in [MANUAL-INSTALL.md](MANUAL-INSTALL.md).
+These notes document practical low-level runtime settings verified on physical **Lenovo Legion Y700 (2023 / `TB320FC`)** hardware running **Linux `7.3.11`**, Ubuntu 26.04.1 LTS ARM64 (GNOME 50.1 Wayland), and Mesa `26.2.4` Turnip. They complement the DIY bring-up steps in [MANUAL-INSTALL.md](MANUAL-INSTALL.md).
 
 ---
 
@@ -41,11 +41,13 @@ Applying `patches/userspace/0006-libva-v4l2-coherent-bigcore-copy-and-hevc-fastp
 
 ---
 
-## 2. Eliminating 144 Hz Wayland GTK4 / Window Resize Flicker (`TU_DEBUG=flushall`)
+## 2. Adreno 730 `900 MHz` (`TURBO_L1`) & Removing Global `TU_DEBUG=flushall`
 
-On Adreno 730 with Mesa `26.2.x` Turnip running at 144 Hz Wayland, rapidly resizing or animating dynamic GTK4 / Electron surfaces (such as GNOME Settings or VS Code) can occasionally display clipped glyphs or brief horizontal tile flicker caused by asynchronous tile-cache invalidation.
+Earlier `7.3.0-rc3` bring-up used `TU_DEBUG=flushall` globally in `/etc/environment` to guard against dynamic GTK4 tile-cache flicker on Adreno 730. With **Linux `7.3.11` + `patches/kernel/0009`** (fixing Adreno 730 UBWC `SP_NC_MODE_CNTL` restore and GMU HFI/deadlock bugs) and Mesa `26.2.4` Turnip:
 
-Setting `TU_DEBUG=flushall` in the desktop session environment eliminates dynamic-resize flicker completely on desktop compositing and GTK4/Electron windows. Keep it scoped to desktop apps rather than heavy 3D games if you want maximum Vulkan throughput in fullscreen gaming.
+- Removing global `TU_DEBUG=flushall` yields **zero GTK4 text or resize artifacts** in daily GNOME 50 Wayland use (verified across Settings, Files, browser, and camera), while eliminating forced UCHE/CCU cache flushes after every Vulkan draw call.
+- Combined with unlocking Adreno 730 **`900 MHz` (`TURBO_L1`)**, same-device off-screen `glmark2` benchmarks improve by **`+31.8%`** overall GLES score (`337` → `444`, `[build]` geometry upload `320` → `799 FPS`) and **`+16.5%`** on Turnip Vulkan `[build]` (`502` → `585 FPS`).
+- If you ever encounter GTK4 artifacts on an older Mesa build, you can re-enable `TU_DEBUG=flushall` per-app or in `~/.config/environment.d/`.
 
 ---
 
@@ -74,11 +76,13 @@ The onboard WCN6855 Wi-Fi 6E card can emit periodic PCIe AER correctable warning
 
 ---
 
-## 5. Adreno 730 Kernel Stability Fixes (`patches/kernel/0009–0011`)
+## 5. Adreno 730 Stability (`0009`), VPU20 Hardware Encode & PMK8350 Writable RTC (`0001`/`0005`)
 
-- **UBWC compute/DXVK macrotile corruption (`0009`)**: On Adreno 730 (`SM8475` / LPDDR5 HBB 16), `a6xx_set_hwcg(gpu, true)` previously ran before `a6xx_set_ubwc_config()`, leaving `SP_NC_MODE_CNTL` in `USPTP` at reset default `0x2` (HBB 14), and `a7xx_pwrup_reglist` omitted `REG_A6XX_SP_NC_MODE_CNTL` across preemption/power-up. Patch `0009` fixes initialization ordering and adds `a730_pwrup_reglist`, eliminating compute/DXVK horizontal tile scrambling (verified `0.00%` mismatch across compute `imageStore` tests and *Sekiro* live gameplay).
-- **GMU HFI IRQ race & SMMU fault-capture deadlock (`0010`)**: `a6xx_hfi_irq()` previously cleared all bits in `GMU2HOST_INTR_INFO` rather than masking to `A6XX_HFI_IRQ_MASK`, stealing polled `MSGQ`/OOB ack bits and causing 1-second `HFI_H2F_MSG_GX_BW_PERF_VOTE` timeouts; separately, `adreno_fault_handler()` re-initialized `fault_coredump_done` before taking `gpu->lock`, causing a permanent AB-BA `D`-state deadlock with `recover_worker` (`gpu-worker`) that could also block `s2idle`. Patch `0010` restricts HFI IRQ acks to owned bits, masks/flushes `GMU2HOST_INTR_MASK` across GMU boot, replaces the completion with a bounded `wait_on_bit_timeout` (`2000 ms`, single retry), and uses `mutex_trylock` + non-blocking runtime PM in fault capture (verified `0` spurious `hfi` IRQs across 40+ GMU resume cycles and 48 devfreq transitions).
-- **Camera regulator & Type-C mux sleep PM (`0011`)**: Adds `SYSTEM_SLEEP_PM_OPS` to `wl2864c-regulator` (powers down `vdd`/`vio` during suspend when camera LDOs are idle) and `fsa4480` (defers UCSI I2C updates arriving while `i2c-1` is suspended).
+- **Clean-room VPU20 Hardware Encode (`0005`)**: Uses a static **`2 MiB no-map`** Secure ARP pool (`0xb0200000` → IOVA `0x1000000..0x1200000`, `iris_secure_arp.c`) while preserving `&iris` `dma-coherent` (1080p H.264 `149 FPS`, 1080p HEVC `242 FPS`, 4K HEVC `79.1 FPS`, VA-API HEVC `246.9 FPS`). Remember to align output width to 128 pixels for `vpu20_4v.mbn`. See **[VPU20-HW-ENCODE-AND-SDAM-RTC.md](VPU20-HW-ENCODE-AND-SDAM-RTC.md)**.
+- **PMK8350 Hardware Writable RTC (`0001`)**: Uses `pmk8350_sdam_2` (`rtc-offset@74`) to store the 4-byte wall-clock offset across cold reboots and 10s hard resets, restoring accurate time at kernel `t=0.21s` before rootfs mount. See **[VPU20-HW-ENCODE-AND-SDAM-RTC.md](VPU20-HW-ENCODE-AND-SDAM-RTC.md)**.
+- **UFS `850 MHz` Turbo & USB Plug-in Wakeup (`0008`)**: Unlocks UFS `850 MHz` Turbo OPP (`1,407–1,619 MB/s` cold read, `474–798 MB/s` direct write, verified across `s2idle`) and wires `qcom_battmgr` USB plug-in wakeup.
+- **UBWC compute/DXVK macrotile corruption & GMU HFI/SMMU deadlock (`0009`)**: Fixes `a6xx_set_ubwc_config()` ordering + `a730_pwrup_reglist` (`0.00%` compute mismatch), restricts `a6xx_hfi_irq()` acks to `A6XX_HFI_IRQ_MASK` (`0` spurious `hfi` IRQs), and eliminates the `adreno_fault_handler()` AB-BA deadlock.
+- **Camera regulator & Type-C mux sleep PM (`0010`)**: Adds `SYSTEM_SLEEP_PM_OPS` to `wl2864c-regulator` and `fsa4480` (defers UCSI I2C updates arriving while `i2c-1` is suspended).
 
 ---
 
@@ -90,6 +94,6 @@ For the full hardware map, live ADSP ULOG capture, disassembly evidence, and our
 
 ---
 
-## Looking for the Complete Tuned Desktop Experience?
+## Want to Learn More About the Full System Work?
 
-These notes cover the open low-level configuration points for DIY builders. For the full customized desktop integration—including the native GTK4 Hardware Control Center, GNOME 50 quick tiles, frosted OSK + native ARM64 input method stack, touch camera app, large-font SteamOS overlay, and 6 on-device video demos—visit **[codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/)**.
+Because of copyright and security boundaries, this GitHub repository only distributes the open-source kernel patches and DIY documentation. To explore the complete Y700 Linux system integration, on-device demos, and ongoing engineering notes, visit **[codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/)**.

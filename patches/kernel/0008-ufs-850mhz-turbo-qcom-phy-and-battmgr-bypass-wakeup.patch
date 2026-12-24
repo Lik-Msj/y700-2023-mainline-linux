@@ -1,0 +1,1324 @@
+From: CodeCodeV <dev@codecodev.com>
+Subject: [PATCH] ufs/phy/power: UFS 850 MHz Turbo OPP, quiesce fix, eUSB2 repeater and qcom_battmgr bypass + USB wakeup
+
+---
+diff --git a/drivers/phy/qualcomm/Kconfig b/drivers/phy/qualcomm/Kconfig
+index 9113e1099..2eba376a6 100644
+--- a/drivers/phy/qualcomm/Kconfig
++++ b/drivers/phy/qualcomm/Kconfig
+@@ -145,6 +145,14 @@ config PHY_QCOM_EUSB2_REPEATER
+ 	  PMICs. The repeater is paired with a Synopsys or M31 eUSB2 Phy
+ 	  on Qualcomm SOCs.
+ 
++config PHY_QCOM_I2C_EUSB2_REPEATER
++	tristate "Qualcomm SNPS I2C eUSB2 Repeater Driver"
++	depends on OF && I2C && (ARCH_QCOM || COMPILE_TEST)
++	select GENERIC_PHY
++	help
++	  Enable support for high-speed SNPS eUSB2 repeaters on Qualcomm
++	  platforms connected via I2C.
++
+ config PHY_QCOM_M31_USB
+ 	tristate "Qualcomm M31 HS PHY driver support"
+ 	depends on USB && (ARCH_QCOM || COMPILE_TEST)
+diff --git a/drivers/phy/qualcomm/Makefile b/drivers/phy/qualcomm/Makefile
+index 8bf887d58..0f7ecf1fd 100644
+--- a/drivers/phy/qualcomm/Makefile
++++ b/drivers/phy/qualcomm/Makefile
+@@ -19,6 +19,7 @@ obj-$(CONFIG_PHY_QCOM_QMP_USB_LEGACY)	+= phy-qcom-qmp-usb-legacy.o
+ obj-$(CONFIG_PHY_QCOM_QUSB2)		+= phy-qcom-qusb2.o
+ obj-$(CONFIG_PHY_QCOM_EUSB2_REPEATER)	+= phy-qcom-eusb2-repeater.o
+ obj-$(CONFIG_PHY_QCOM_UNIPHY_PCIE_28LP)	+= phy-qcom-uniphy-pcie-28lp.o
++obj-$(CONFIG_PHY_QCOM_I2C_EUSB2_REPEATER) += phy-qcom-i2c-eusb2-repeater.o
+ obj-$(CONFIG_PHY_QCOM_USB_HS) 		+= phy-qcom-usb-hs.o
+ obj-$(CONFIG_PHY_QCOM_USB_HSIC) 	+= phy-qcom-usb-hsic.o
+ obj-$(CONFIG_PHY_QCOM_USB_HS_28NM)	+= phy-qcom-usb-hs-28nm.o
+diff --git a/drivers/phy/qualcomm/phy-qcom-i2c-eusb2-repeater.c b/drivers/phy/qualcomm/phy-qcom-i2c-eusb2-repeater.c
+new file mode 100644
+index 000000000..e386336e5
+--- /dev/null
++++ b/drivers/phy/qualcomm/phy-qcom-i2c-eusb2-repeater.c
+@@ -0,0 +1,444 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2023, Linaro Limited
++ */
++
++#include <linux/err.h>
++#include <linux/i2c.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <linux/regmap.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++
++#define EUSB2_3P0_VOL_MIN			3075000 /* uV */
++#define EUSB2_3P0_VOL_MAX			3300000 /* uV */
++#define EUSB2_3P0_HPM_LOAD			3500	/* uA */
++
++#define EUSB2_1P8_VOL_MIN			1800000 /* uV */
++#define EUSB2_1P8_VOL_MAX			1800000 /* uV */
++#define EUSB2_1P8_HPM_LOAD			32000	/* uA */
++
++/* NXP eUSB2 repeater registers */
++#define RESET_CONTROL			0x01
++#define LINK_CONTROL1			0x02
++#define LINK_CONTROL2			0x03
++#define eUSB2_RX_CONTROL		0x04
++#define eUSB2_TX_CONTROL		0x05
++#define USB2_RX_CONTROL			0x06
++#define USB2_TX_CONTROL1		0x07
++#define USB2_TX_CONTROL2		0x08
++#define USB2_HS_TERMINATION		0x09
++#define RAP_SIGNATURE			0x0D
++#define VDX_CONTROL			0x0E
++#define DEVICE_STATUS			0x0F
++#define LINK_STATUS			0x10
++#define REVISION_ID			0x13
++#define CHIP_ID_0			0x14
++#define CHIP_ID_1			0x15
++#define CHIP_ID_2			0x16
++
++/* TI eUSB2 repeater registers */
++#define GPIO0_CONFIG			0x00
++#define GPIO1_CONFIG			0x40
++#define UART_PORT1			0x50
++#define EXTRA_PORT1			0x51
++#define U_TX_ADJUST_PORT1		0x70
++#define U_HS_TX_PRE_EMPHASIS_P1		0x71
++#define U_RX_ADJUST_PORT1		0x72
++#define U_DISCONNECT_SQUELCH_PORT1	0x73
++#define E_HS_TX_PRE_EMPHASIS_P1		0x77
++#define E_TX_ADJUST_PORT1		0x78
++#define E_RX_ADJUST_PORT1		0x79
++#define REV_ID				0xB0
++#define GLOBAL_CONFIG			0xB2
++#define INT_ENABLE_1			0xB3
++#define INT_ENABLE_2			0xB4
++#define BC_CONTROL			0xB6
++#define BC_STATUS_1			0xB7
++#define INT_STATUS_1			0xA3
++#define INT_STATUS_2			0xA4
++
++enum eusb2_repeater_type {
++	TI_REPEATER,
++	NXP_REPEATER,
++};
++
++struct i2c_repeater_chip {
++	enum eusb2_repeater_type repeater_type;
++};
++
++struct i2c_eusb2_repeater {
++	struct device			*dev;
++	struct phy			*phy;
++	struct regmap			*regmap;
++	const struct i2c_repeater_chip	*chip;
++	u16				reg_base;
++	struct regulator		*vdd18;
++	struct regulator		*vdd3;
++	bool				power_enabled;
++
++	struct gpio_desc		*reset_gpiod;
++	u32				*param_override_seq;
++	u8				param_override_seq_cnt;
++	u32				*param_override_seq_host;
++	u8				param_override_seq_cnt_host;
++};
++
++static int eusb2_i2c_read_reg(struct i2c_eusb2_repeater *rptr, u8 reg, u8 *val)
++{
++	int ret;
++	unsigned int reg_val;
++
++	ret = regmap_read(rptr->regmap, reg, &reg_val);
++	if (ret < 0) {
++		dev_err(rptr->dev, "Failed to read reg: 0x%02x ret=%d\n", reg, ret);
++		return ret;
++	}
++
++	*val = reg_val;
++	dev_dbg(rptr->dev, "read reg: 0x%02x val:0x%02x\n", reg, *val);
++
++	return 0;
++}
++
++static int eusb2_i2c_write_reg(struct i2c_eusb2_repeater *rptr, u8 reg, u8 val)
++{
++	int ret;
++
++	ret = regmap_write(rptr->regmap, reg, val);
++	if (ret < 0) {
++		dev_err(rptr->dev, "failed to write 0x%02x to reg: 0x%02x ret=%d\n", val, reg, ret);
++		return ret;
++	}
++
++	dev_dbg(rptr->dev, "write reg: 0x%02x val:0x%02x\n", reg, val);
++
++	return 0;
++}
++
++static void eusb2_repeater_update_seq(struct i2c_eusb2_repeater *rptr, u32 *seq, u8 cnt)
++{
++	int i;
++
++	dev_dbg(rptr->dev, "param override seq count: %d\n", cnt);
++	for (i = 0; i < cnt; i = i+2) {
++		dev_dbg(rptr->dev, "write 0x%02x to 0x%02x\n", seq[i], seq[i+1]);
++		eusb2_i2c_write_reg(rptr, seq[i+1], seq[i]);
++	}
++}
++
++static int i2c_eusb2_repeater_init(struct phy *phy)
++{
++	struct i2c_eusb2_repeater *rptr = phy_get_drvdata(phy);
++	const struct i2c_repeater_chip *chip = rptr->chip;
++	int ret;
++	u8 reg_val;
++
++	if (rptr->power_enabled) {
++		dev_info(rptr->dev, "regulators are already on\n");
++		return 0;
++	}
++
++	ret = regulator_set_load(rptr->vdd18, EUSB2_1P8_HPM_LOAD);
++	if (ret < 0) {
++		dev_err(rptr->dev, "Unable to set HPM of vdd12: %d\n", ret);
++		return ret;
++	}
++
++	ret = regulator_set_voltage(rptr->vdd18, EUSB2_1P8_VOL_MIN,
++						EUSB2_1P8_VOL_MAX);
++	if (ret) {
++		dev_err(rptr->dev,
++				"Unable to set voltage for vdd18: %d\n", ret);
++		return ret;
++	}
++
++	ret = regulator_enable(rptr->vdd18);
++	if (ret) {
++		dev_err(rptr->dev, "Unable to enable vdd18: %d\n", ret);
++		return ret;
++	}
++
++	ret = regulator_set_load(rptr->vdd3, EUSB2_3P0_HPM_LOAD);
++	if (ret < 0) {
++		dev_err(rptr->dev, "Unable to set HPM of vdd3: %d\n", ret);
++		return ret;
++	}
++
++	ret = regulator_set_voltage(rptr->vdd3, EUSB2_3P0_VOL_MIN,
++						EUSB2_3P0_VOL_MAX);
++	if (ret) {
++		dev_err(rptr->dev,
++				"Unable to set voltage for vdd3: %d\n", ret);
++		return ret;
++	}
++
++	ret = regulator_enable(rptr->vdd3);
++	if (ret) {
++		dev_err(rptr->dev, "Unable to enable vdd3: %d\n", ret);
++		return ret;
++	}
++
++	rptr->power_enabled = true;
++	pr_debug("I2C eUSB2 repeater regulators are turned on\n");
++
++	switch (chip->repeater_type) {
++	case TI_REPEATER:
++		eusb2_i2c_read_reg(rptr, REV_ID, &reg_val);
++		break;
++	case NXP_REPEATER:
++		eusb2_i2c_read_reg(rptr, REVISION_ID, &reg_val);
++		break;
++	default:
++		dev_err(rptr->dev, "Invalid repeater\n");
++	}
++
++	dev_info(rptr->dev, "eUSB2 repeater version = 0x%x\n", reg_val);
++	dev_info(rptr->dev, "eUSB2 repeater init\n");
++
++	return ret;
++}
++
++static int i2c_eusb2_repeater_set_mode(struct phy *phy,
++				   enum phy_mode mode, int submode)
++{
++	struct i2c_eusb2_repeater *rptr = phy_get_drvdata(phy);
++
++	switch (mode) {
++	case PHY_MODE_USB_HOST:
++		eusb2_repeater_update_seq(rptr, rptr->param_override_seq_host,
++					rptr->param_override_seq_cnt_host);
++		dev_info(rptr->dev, "Set phy mode to usb host\n");
++		break;
++	case PHY_MODE_USB_DEVICE:
++		eusb2_repeater_update_seq(rptr, rptr->param_override_seq,
++					rptr->param_override_seq_cnt);
++		dev_info(rptr->dev, "Set phy mode to usb device\n");
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int i2c_eusb2_repeater_exit(struct phy *phy)
++{
++	struct i2c_eusb2_repeater *rptr = phy_get_drvdata(phy);
++	int ret;
++
++	ret = regulator_disable(rptr->vdd3);
++	if (ret)
++		dev_err(rptr->dev, "Unable to disable vdd3: %d\n", ret);
++
++	ret = regulator_set_voltage(rptr->vdd3, 0, EUSB2_3P0_VOL_MAX);
++	if (ret)
++		dev_err(rptr->dev,
++			"Unable to set (0) voltage for vdd3: %d\n", ret);
++
++	ret = regulator_set_load(rptr->vdd3, 0);
++	if (ret < 0)
++		dev_err(rptr->dev, "Unable to set (0) HPM of vdd3\n");
++
++	ret = regulator_disable(rptr->vdd18);
++	if (ret)
++		dev_err(rptr->dev, "Unable to disable vdd18:%d\n", ret);
++
++	ret = regulator_set_voltage(rptr->vdd18, 0, EUSB2_1P8_VOL_MAX);
++	if (ret)
++		dev_err(rptr->dev,
++			"Unable to set (0) voltage for vdd18: %d\n", ret);
++
++	ret = regulator_set_load(rptr->vdd18, 0);
++	if (ret < 0)
++		dev_err(rptr->dev, "Unable to set LPM of vdd18\n");
++
++	rptr->power_enabled = false;
++	dev_dbg(rptr->dev, "I2C eUSB2 repeater's regulators are turned off.\n");
++
++	return ret;
++}
++
++static const struct phy_ops i2c_eusb2_repeater_ops = {
++	.init		= i2c_eusb2_repeater_init,
++	.exit		= i2c_eusb2_repeater_exit,
++	.set_mode	= i2c_eusb2_repeater_set_mode,
++	.owner		= THIS_MODULE,
++};
++
++static const struct regmap_config i2c_eusb2_regmap = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0xff,
++};
++
++static struct i2c_repeater_chip repeater_chip[] = {
++	[NXP_REPEATER] = {
++		.repeater_type = NXP_REPEATER,
++	},
++	[TI_REPEATER] = {
++		.repeater_type = TI_REPEATER,
++	}
++};
++
++static const struct of_device_id i2c_eusb2_repeater_of_match_table[] = {
++	{
++		.compatible = "nxp,eusb2-repeater",
++		.data = &repeater_chip[NXP_REPEATER],
++	},
++	{
++		.compatible = "ti,eusb2-repeater",
++		.data = &repeater_chip[TI_REPEATER],
++	},
++	{ },
++};
++MODULE_DEVICE_TABLE(of, i2c_eusb2_repeater_of_match_table);
++
++static int i2c_eusb2_repeater_probe(struct i2c_client *client)
++{
++	struct i2c_eusb2_repeater *rptr;
++	struct device *dev = &client->dev;
++	struct phy_provider *phy_provider;
++	struct device_node *np = dev->of_node;
++	const struct of_device_id *match;
++	int ret, num_elem;
++	u32 res;
++
++	rptr = devm_kzalloc(dev, sizeof(*rptr), GFP_KERNEL);
++	if (!rptr) {
++		dev_err(dev, "unable to allocate i2c_eusb2_repeater\n");
++		return -ENOMEM;
++	}
++
++	rptr->dev = dev;
++	dev_set_drvdata(dev, rptr);
++
++	match = of_match_node(i2c_eusb2_repeater_of_match_table, dev->of_node);
++	rptr->chip = match->data;
++
++	rptr->regmap = devm_regmap_init_i2c(client, &i2c_eusb2_regmap);
++	if (!rptr->regmap) {
++		dev_err(dev, "devm_regmap_init_i2c failed\n");
++		return -ENODEV;
++	}
++
++	ret = of_property_read_u32(np, "reg", &res);
++	if (ret < 0) {
++		dev_err(dev, "failed to read reg\n");
++		return ret;
++	}
++
++	rptr->vdd3 = devm_regulator_get(dev, "vdd3");
++	if (IS_ERR(rptr->vdd3)) {
++		dev_err(dev, "unable to get vdd3 supply\n");
++		return PTR_ERR(rptr->vdd3);
++	}
++
++	rptr->vdd18 = devm_regulator_get(dev, "vdd18");
++	if (IS_ERR(rptr->vdd18)) {
++		dev_err(dev, "unable to get vdd18 supply\n");
++		return PTR_ERR(rptr->vdd18);
++	}
++
++	rptr->reset_gpiod = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(rptr->reset_gpiod)) {
++		return PTR_ERR(rptr->reset_gpiod);
++	}
++
++	num_elem = of_property_count_elems_of_size(dev->of_node, "qcom,param-override-seq",
++				sizeof(*rptr->param_override_seq));
++	if (num_elem > 0) {
++		if (num_elem % 2) {
++			dev_err(dev, "invalid param_override_seq_len\n");
++			return -EINVAL;
++		}
++
++		rptr->param_override_seq_cnt = num_elem;
++		rptr->param_override_seq = devm_kcalloc(dev,
++				rptr->param_override_seq_cnt,
++				sizeof(*rptr->param_override_seq), GFP_KERNEL);
++		if (!rptr->param_override_seq) {
++			return -ENOMEM;
++		}
++
++		ret = of_property_read_u32_array(dev->of_node,
++				"qcom,param-override-seq",
++				rptr->param_override_seq,
++				rptr->param_override_seq_cnt);
++		if (ret) {
++			dev_err(dev, "qcom,param-override-seq read failed %d\n",
++									ret);
++			return ret;
++		}
++	}
++
++	num_elem = of_property_count_elems_of_size(dev->of_node, "qcom,param-override-seq-host",
++				sizeof(*rptr->param_override_seq_host));
++	if (num_elem > 0) {
++		if (num_elem % 2) {
++			dev_err(dev, "invalid param_override_seq_host_len\n");
++			return -EINVAL;
++		}
++
++		rptr->param_override_seq_cnt_host = num_elem;
++		rptr->param_override_seq_host = devm_kcalloc(dev,
++				rptr->param_override_seq_cnt_host,
++				sizeof(*rptr->param_override_seq_host), GFP_KERNEL);
++		if (!rptr->param_override_seq_host) {
++			return -ENOMEM;
++		}
++
++		ret = of_property_read_u32_array(dev->of_node,
++				"qcom,param-override-seq-host",
++				rptr->param_override_seq_host,
++				rptr->param_override_seq_cnt_host);
++		if (ret) {
++			dev_err(dev, "qcom,param-override-seq-host read failed %d\n",
++									ret);
++			return ret;
++		}
++	}
++
++
++	rptr->phy = devm_phy_create(dev, np, &i2c_eusb2_repeater_ops);
++	if (IS_ERR(rptr->phy)) {
++		dev_err(dev, "failed to create PHY: %d\n", ret);
++		return PTR_ERR(rptr->phy);
++	}
++
++	phy_set_drvdata(rptr->phy, rptr);
++
++	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	if (IS_ERR(phy_provider))
++		return PTR_ERR(phy_provider);
++
++	dev_info(dev, "Registered Qcom-I2C-eUSB2 repeater\n");
++
++	return 0;
++}
++
++static void i2c_eusb2_repeater_remove(struct i2c_client *client)
++{
++	struct i2c_eusb2_repeater *rptr = i2c_get_clientdata(client);
++
++	if (!rptr)
++		return;
++
++	i2c_eusb2_repeater_exit(rptr->phy);
++}
++
++static struct i2c_driver i2c_eusb2_repeater_driver = {
++	.probe		= i2c_eusb2_repeater_probe,
++	.remove		= i2c_eusb2_repeater_remove,
++	.driver = {
++		.name	= "qcom-i2c-eusb2-repeater",
++		.of_match_table = i2c_eusb2_repeater_of_match_table,
++	},
++};
++
++module_i2c_driver(i2c_eusb2_repeater_driver);
++
++MODULE_DESCRIPTION("Qualcomm I2C eUSB2 Repeater driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index c39ced168..119b07ab5 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -2604,6 +2604,7 @@ struct qmp_combo {
+ 
+ 	struct typec_switch_dev *sw;
+ 	enum typec_orientation orientation;
++	bool hardware_port_select;
+ 
+ 	struct typec_mux_dev *mux;
+ };
+@@ -4061,15 +4062,20 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ 		qphy_clrbits(aon_toggle, cfg->regs[QPHY_DP_AON_TOGGLE_ENABLE], 0x1);
+ 	}
+ 
+-	/* Use software based port select and switch on typec orientation */
+-	val = SW_PORTSELECT_MUX;
+-	if (qmp->orientation == TYPEC_ORIENTATION_REVERSE)
+-		val |= SW_PORTSELECT_VAL;
++	if (qmp->hardware_port_select) {
++		/* This board wires CC orientation to the QMP hardware select pin. */
++		qphy_clrbits(com, QPHY_V3_DP_COM_TYPEC_CTRL, SW_PORTSELECT_MUX);
++	} else {
++		/* Use software based port select and switch on typec orientation */
++		val = SW_PORTSELECT_MUX;
++		if (qmp->orientation == TYPEC_ORIENTATION_REVERSE)
++			val |= SW_PORTSELECT_VAL;
+ 
+-	if (cfg->invert_cc_polarity)
+-		val |= INVERT_CC_POLARITY;
++		if (cfg->invert_cc_polarity)
++			val |= INVERT_CC_POLARITY;
+ 
+-	writel(val, com + QPHY_V3_DP_COM_TYPEC_CTRL);
++		writel(val, com + QPHY_V3_DP_COM_TYPEC_CTRL);
++	}
+ 
+ 	switch (qmp->qmpphy_mode) {
+ 	case QMPPHY_MODE_USB3DP:
+@@ -4779,6 +4785,11 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
+ 	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 
++	/*
++	 * Even with hardware COM port selection, DP lane power and PHY_MODE
++	 * still need the connector orientation. Keep the ordinary state update;
++	 * qmp_combo_com_init() continues to select the hardware input.
++	 */
+ 	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
+ 		return 0;
+ 
+@@ -5212,6 +5223,8 @@ static int qmp_combo_probe(struct platform_device *pdev)
+ 	dev_set_drvdata(dev, qmp);
+ 
+ 	qmp->orientation = TYPEC_ORIENTATION_NORMAL;
++	qmp->hardware_port_select = of_property_read_bool(dev->of_node,
++						      "qcom,hardware-port-select");
+ 
+ 	qmp->cfg = of_device_get_match_data(dev);
+ 	if (!qmp->cfg)
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
+index d4aca22c1..6678aa70f 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
+@@ -800,18 +800,16 @@ static const struct qmp_phy_init_tbl sm8475_ufsphy_serdes[] = {
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_HSCLK_SEL_1, 0x11),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_HSCLK_HS_SWITCH_SEL_1, 0x00),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP_EN, 0x01),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_MAP, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_IVCO, 0x0f),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_INITVAL2, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_BG_TIMER, 0x0e),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE0, 0x82),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE0, 0x14),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCTRL_MODE0, 0x18),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_MODE0, 0x18),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP1_MODE0, 0xff),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE0, 0x0c),
+-};
+-
+-static const struct qmp_phy_init_tbl sm8475_ufsphy_g4_serdes[] = {
+-	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_MAP, 0x04),
+-	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_IVCO, 0x0f),
+-	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE0, 0x14),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE1, 0x98),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE1, 0x14),
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCTRL_MODE1, 0x18),
+@@ -820,10 +818,38 @@ static const struct qmp_phy_init_tbl sm8475_ufsphy_g4_serdes[] = {
+ 	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE1, 0x0f),
+ };
+ 
+-static const struct qmp_phy_init_tbl sm8475_ufsphy_g4_pcs[] = {
++static const struct qmp_phy_init_tbl sm8475_ufsphy_tx[] = {
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_TX_LANE_MODE_1, 0x05),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_TX_RES_CODE_LANE_OFFSET_TX, 0x07),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_TX_FR_DCC_CTRL, 0x4c),
++};
++
++static const struct qmp_phy_init_tbl sm8475_ufsphy_rx[] = {
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_UCDR_FO_GAIN_RATE2, 0x0c),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_VGA_CAL_MAN_VAL, 0x0e),
++
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE_0_1_B0, 0xc2),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE_0_1_B1, 0xc2),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE_0_1_B3, 0x1a),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE_0_1_B6, 0x60),
++
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE2_B3, 0x9e),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE2_B6, 0x60),
++
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B3, 0x9e),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B4, 0x0e),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B5, 0x36),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B8, 0x02),
++};
++
++static const struct qmp_phy_init_tbl sm8475_ufsphy_pcs[] = {
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_MID_TERM_CTRL1, 0x43),
+ 	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_PLL_CNTL, 0x0b),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_LARGE_AMP_DRV_LVL, 0x0f),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_SIGDET_CTRL2, 0x69),
+ 	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_HSGEAR_CAPABILITY, 0x04),
+ 	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_HSGEAR_CAPABILITY, 0x04),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_MULTI_LANE_CTRL1, 0x02),
+ };
+ 
+ static const struct qmp_phy_init_tbl sm8550_ufsphy_serdes[] = {
+@@ -1725,28 +1751,17 @@ static const struct qmp_phy_cfg sm8475_ufsphy_cfg = {
+ 	.tbls = {
+ 		.serdes		= sm8475_ufsphy_serdes,
+ 		.serdes_num	= ARRAY_SIZE(sm8475_ufsphy_serdes),
+-		.tx		= sm8550_ufsphy_tx,
+-		.tx_num		= ARRAY_SIZE(sm8550_ufsphy_tx),
+-		.rx		= sm8550_ufsphy_rx,
+-		.rx_num		= ARRAY_SIZE(sm8550_ufsphy_rx),
+-		.pcs		= sm8550_ufsphy_pcs,
+-		.pcs_num	= ARRAY_SIZE(sm8550_ufsphy_pcs),
++		.tx		= sm8475_ufsphy_tx,
++		.tx_num		= ARRAY_SIZE(sm8475_ufsphy_tx),
++		.rx		= sm8475_ufsphy_rx,
++		.rx_num		= ARRAY_SIZE(sm8475_ufsphy_rx),
++		.pcs		= sm8475_ufsphy_pcs,
++		.pcs_num	= ARRAY_SIZE(sm8475_ufsphy_pcs),
+ 	},
+ 	.tbls_hs_b = {
+ 		.serdes		= sm8550_ufsphy_hs_b_serdes,
+ 		.serdes_num	= ARRAY_SIZE(sm8550_ufsphy_hs_b_serdes),
+ 	},
+-	.tbls_hs_overlay[0] = {
+-		.serdes		= sm8475_ufsphy_g4_serdes,
+-		.serdes_num	= ARRAY_SIZE(sm8475_ufsphy_g4_serdes),
+-		.tx		= sm8550_ufsphy_g4_tx,
+-		.tx_num		= ARRAY_SIZE(sm8550_ufsphy_g4_tx),
+-		.rx		= sm8550_ufsphy_g4_rx,
+-		.rx_num		= ARRAY_SIZE(sm8550_ufsphy_g4_rx),
+-		.pcs		= sm8475_ufsphy_g4_pcs,
+-		.pcs_num	= ARRAY_SIZE(sm8475_ufsphy_g4_pcs),
+-		.max_gear	= UFS_HS_G4,
+-	},
+ 	.vreg_list		= sm8475_ufsphy_vreg_l,
+ 	.num_vregs		= ARRAY_SIZE(sm8475_ufsphy_vreg_l),
+ 	.regs			= ufsphy_v6_regs_layout,
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 636d6f6ac..f6699cb1f 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -74,6 +74,7 @@ enum qcom_battmgr_variant {
+ #define BATT_CHG_CTRL_EN		24
+ #define BATT_CHG_CTRL_START_THR		25
+ #define BATT_CHG_CTRL_END_THR		26
++#define BATT_CHG_EN			27
+ 
+ #define BATTMGR_USB_PROPERTY_GET	0x32
+ #define BATTMGR_USB_PROPERTY_SET	0x33
+@@ -87,6 +88,7 @@ enum qcom_battmgr_variant {
+ #define USB_ADAP_TYPE			7
+ #define USB_MOISTURE_DET_EN		8
+ #define USB_MOISTURE_DET_STS		9
++#define USB_INPUT_SUSPEND		17
+ 
+ #define BATTMGR_WLS_PROPERTY_GET	0x34
+ #define BATTMGR_WLS_PROPERTY_SET	0x35
+@@ -284,6 +286,7 @@ struct qcom_battmgr_status {
+ 
+ 	unsigned int discharge_time;
+ 	unsigned int charge_time;
++	bool chg_en;
+ };
+ 
+ struct qcom_battmgr_ac {
+@@ -292,6 +295,7 @@ struct qcom_battmgr_ac {
+ 
+ struct qcom_battmgr_usb {
+ 	bool online;
++	bool input_suspend;
+ 	unsigned int voltage_now;
+ 	unsigned int voltage_max;
+ 	unsigned int current_now;
+@@ -450,6 +454,7 @@ static const u8 sm8350_bat_prop_map[] = {
+ 	[POWER_SUPPLY_PROP_POWER_NOW] = BATT_POWER_NOW,
+ 	[POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD] = BATT_CHG_CTRL_START_THR,
+ 	[POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD] = BATT_CHG_CTRL_END_THR,
++	[POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR] = BATT_CHG_EN,
+ };
+ 
+ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
+@@ -458,6 +463,11 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
+ 	unsigned int prop;
+ 	int ret;
+ 
++	if (psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR ||
++	    psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
++	    psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
++		return 0;
++
+ 	if (psp >= ARRAY_SIZE(sm8350_bat_prop_map))
+ 		return -EINVAL;
+ 
+@@ -634,6 +644,14 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		val->intval = battmgr->info.charge_ctrl_end;
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		if (battmgr->usb.input_suspend)
++			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
++		else if (!battmgr->status.chg_en)
++			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++		else
++			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++		break;
+ 	case POWER_SUPPLY_PROP_MANUFACTURE_YEAR:
+ 		val->intval = battmgr->info.year;
+ 		break;
+@@ -757,12 +775,56 @@ static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *batt
+ 	return 0;
+ }
+ 
++static int qcom_battmgr_set_charge_behaviour(struct qcom_battmgr *battmgr, int behaviour)
++{
++	u32 chg_en, usb_suspend;
++	int ret;
++
++	switch (behaviour) {
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++		chg_en = 1;
++		usb_suspend = 0;
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		chg_en = 0;
++		usb_suspend = 0;
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
++		chg_en = 0;
++		usb_suspend = 1;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					    USB_INPUT_SUSPEND, usb_suspend);
++	if (ret) {
++		mutex_unlock(&battmgr->lock);
++		return ret;
++	}
++	battmgr->usb.input_suspend = usb_suspend != 0;
++
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++					    BATT_CHG_EN, chg_en);
++	if (!ret)
++		battmgr->status.chg_en = chg_en != 0;
++	mutex_unlock(&battmgr->lock);
++
++	if (!ret && battmgr->bat_psy)
++		power_supply_changed(battmgr->bat_psy);
++
++	return ret;
++}
++
+ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 					 enum power_supply_property psp)
+ {
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -785,6 +847,8 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+ 		return qcom_battmgr_set_charge_start_threshold(battmgr, pval->intval);
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		return qcom_battmgr_set_charge_end_threshold(battmgr, pval->intval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return qcom_battmgr_set_charge_behaviour(battmgr, pval->intval);
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -920,11 +984,15 @@ static const enum power_supply_property sm8550_bat_props[] = {
+ 	POWER_SUPPLY_PROP_POWER_NOW,
+ 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+ 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static const struct power_supply_desc sm8550_bat_psy_desc = {
+ 	.name = "qcom-battmgr-bat",
+ 	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+ 	.properties = sm8550_bat_props,
+ 	.num_properties = ARRAY_SIZE(sm8550_bat_props),
+ 	.get_property = qcom_battmgr_bat_get_property,
+@@ -1213,10 +1281,18 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		power_supply_changed(battmgr->bat_psy);
+ 		break;
+ 	case NOTIF_USB_PROPERTY:
+-		power_supply_changed(battmgr->usb_psy);
++		if (battmgr->usb_psy) {
++			power_supply_changed(battmgr->usb_psy);
++			if (device_may_wakeup(&battmgr->usb_psy->dev))
++				pm_wakeup_event(battmgr->dev, 2000);
++		}
+ 		break;
+ 	case NOTIF_WLS_PROPERTY:
+-		power_supply_changed(battmgr->wls_psy);
++		if (battmgr->wls_psy) {
++			power_supply_changed(battmgr->wls_psy);
++			if (device_may_wakeup(&battmgr->wls_psy->dev))
++				pm_wakeup_event(battmgr->dev, 2000);
++		}
+ 		break;
+ 	default:
+ 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
+@@ -1502,11 +1578,21 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		case BATT_CHG_CTRL_END_THR:
+ 			battmgr->info.charge_ctrl_end = le32_to_cpu(resp->intval.value);
+ 			break;
++		case BATT_CHG_EN:
++			battmgr->status.chg_en = le32_to_cpu(resp->intval.value) != 0;
++			break;
+ 		default:
+ 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+ 			break;
+ 		}
+ 		break;
++	case BATTMGR_BAT_PROPERTY_SET:
++	case BATTMGR_USB_PROPERTY_SET:
++		if (payload_len == sizeof(resp->intval))
++			battmgr->error = le32_to_cpu(resp->intval.result);
++		else
++			battmgr->error = 0;
++		break;
+ 	case BATTMGR_USB_PROPERTY_GET:
+ 		property = le32_to_cpu(resp->intval.property);
+ 		if (payload_len != sizeof(resp->intval)) {
+@@ -1543,6 +1629,9 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		case USB_ADAP_TYPE:
+ 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+ 			break;
++		case USB_INPUT_SUSPEND:
++			battmgr->usb.input_suspend = le32_to_cpu(resp->intval.value) != 0;
++			break;
+ 		default:
+ 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+ 			break;
+@@ -1643,6 +1732,7 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
+ 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
+ 	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
+ 	{ .compatible = "qcom,sc8280xp-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
++	{ .compatible = "qcom,sm8450-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
+ 	{ .compatible = "qcom,sm8550-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
+ 	{ .compatible = "qcom,x1e80100-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
+ 	/* Unmatched devices falls back to QCOM_BATTMGR_SM8350 */
+@@ -1667,6 +1757,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		return -ENOMEM;
+ 
+ 	battmgr->dev = dev;
++	battmgr->status.chg_en = true;
++	battmgr->info.charge_ctrl_start = 0;
++	battmgr->info.charge_ctrl_end = 100;
+ 
+ 	psy_cfg.drv_data = battmgr;
+ 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
+@@ -1750,6 +1843,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	if (IS_ERR(battmgr->client))
+ 		return PTR_ERR(battmgr->client);
+ 
++	ret = devm_device_init_wakeup(dev);
++	if (ret)
++		return ret;
++
+ 	pmic_glink_client_register(battmgr->client);
+ 
+ 	return 0;
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 2c1a14e25..7625fa2f6 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -1156,7 +1156,8 @@ int ufshcd_opp_config_clks(struct device *dev, struct opp_table *opp_table,
+ 
+ 			trace_ufshcd_clk_scaling(hba,
+ 				(scaling_down ? "scaled down" : "scaled up"),
+-				clki->name, hba->clk_scaling.target_freq, freq);
++				clki->name, clki->curr_freq, freq);
++			clki->curr_freq = freq;
+ 		}
+ 	}
+ 
+@@ -9969,7 +9970,8 @@ static int ufshcd_init_clocks(struct ufs_hba *hba)
+ 		if (!strcmp(clki->name, "ref_clk"))
+ 			ufshcd_parse_dev_ref_clk_freq(hba, clki->clk);
+ 
+-		if (clki->max_freq) {
++		/* OPP core raises required performance states before clocks. */
++		if (clki->max_freq && !hba->use_pm_opp) {
+ 			ret = clk_set_rate(clki->clk, clki->max_freq);
+ 			if (ret) {
+ 				dev_err(hba->dev, "%s: %s clk set rate(%dHz) failed, %d\n",
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index e013d9621..cd857b22b 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -356,6 +356,9 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
+ {
+ 	int err;
+ 
++	if (host->is_lane_clks_enabled)
++		return 0;
++
+ 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
+ 	if (err)
+ 		return err;
+@@ -641,6 +644,81 @@ static int ufs_qcom_fw_managed_hce_enable_notify(struct ufs_hba *hba,
+ 	return 0;
+ }
+ 
++/**
++ * ufs_qcom_core_clk_freq - Get the core_clk frequency for a configuration
++ *
++ * @hba: host controller instance
++ * @is_pre_scale_up: flag to check if pre scale up condition.
++ * @freq: target opp freq, or ULONG_MAX for the maximum frequency
++ * Return: the core_clk frequency in Hz, or zero if it is unknown.
++ */
++static unsigned long ufs_qcom_core_clk_freq(struct ufs_hba *hba,
++					    bool is_pre_scale_up,
++					    unsigned long freq)
++{
++	struct ufs_clk_info *clki;
++	unsigned long clk_freq;
++
++	if (hba->use_pm_opp && freq != ULONG_MAX) {
++		clk_freq = ufs_qcom_opp_freq_to_clk_freq(hba, freq, "core_clk");
++		if (clk_freq)
++			return clk_freq;
++	}
++
++	list_for_each_entry(clki, &hba->clk_list_head, list) {
++		if (!strcmp(clki->name, "core_clk")) {
++			if (freq == ULONG_MAX || is_pre_scale_up)
++				return clki->max_freq;
++
++			return clk_get_rate(clki->clk);
++		}
++	}
++
++	return 0;
++}
++
++static bool ufs_qcom_is_turbo_freq(struct ufs_qcom_host *host,
++				   unsigned long clk_freq)
++{
++	return host->turbo_mode && clk_freq > UFS_QCOM_NOM_FREQ;
++}
++
++/**
++ * ufs_qcom_set_turbo - Select the turbo or non-turbo controller configuration
++ *
++ * @hba: host controller instance
++ * @enable: true if the core clocks run above UFS_QCOM_NOM_FREQ
++ *
++ * Controllers whose core clocks run above the NOM frequency (850 MHz on
++ * SM8475) need the HCI turbo clock path and the UniPro ATTR_HW_CGC_EN bit
++ * of PA_VS_CLK_CFG_REG while they do. At or below the NOM frequency both
++ * must be cleared. Apply this before raising the clocks into turbo and
++ * after lowering them out of it, with the link in hibern8.
++ *
++ * Return: zero for success and non-zero in case of a failure.
++ */
++static int ufs_qcom_set_turbo(struct ufs_hba *hba, bool enable)
++{
++	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
++	int err;
++
++	if (!host->turbo_mode)
++		return 0;
++
++	ufshcd_rmwl(hba, TEST_BUS_CTRL_2_HCI_SEL_TURBO,
++		    enable ? TEST_BUS_CTRL_2_HCI_SEL_TURBO : 0,
++		    UFS_TEST_BUS_CTRL_2);
++
++	err = ufshcd_dme_rmw(hba, PA_VS_CLK_CFG_REG_HW_CGC_EN,
++			     enable ? PA_VS_CLK_CFG_REG_HW_CGC_EN : 0,
++			     PA_VS_CLK_CFG_REG);
++	if (err)
++		dev_err(hba->dev, "%s: failed to %s turbo mode: %d\n", __func__,
++			enable ? "enable" : "disable", err);
++
++	return err;
++}
++
+ /**
+  * ufs_qcom_cfg_timers - Configure ufs qcom cfg timers
+  *
+@@ -652,8 +730,7 @@ static int ufs_qcom_fw_managed_hce_enable_notify(struct ufs_hba *hba,
+ static int ufs_qcom_cfg_timers(struct ufs_hba *hba, bool is_pre_scale_up, unsigned long freq)
+ {
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+-	struct ufs_clk_info *clki;
+-	unsigned long clk_freq = 0;
++	unsigned long clk_freq;
+ 	u32 core_clk_cycles_per_us;
+ 
+ 	/*
+@@ -665,34 +742,18 @@ static int ufs_qcom_cfg_timers(struct ufs_hba *hba, bool is_pre_scale_up, unsign
+ 	if (host->hw_ver.major < 4 && !ufshcd_is_intr_aggr_allowed(hba))
+ 		return 0;
+ 
+-	if (hba->use_pm_opp && freq != ULONG_MAX) {
+-		clk_freq = ufs_qcom_opp_freq_to_clk_freq(hba, freq, "core_clk");
+-		if (clk_freq)
+-			goto cfg_timers;
+-	}
+-
+-	list_for_each_entry(clki, &hba->clk_list_head, list) {
+-		if (!strcmp(clki->name, "core_clk")) {
+-			if (freq == ULONG_MAX) {
+-				clk_freq = clki->max_freq;
+-				break;
+-			}
+-
+-			if (is_pre_scale_up)
+-				clk_freq = clki->max_freq;
+-			else
+-				clk_freq = clk_get_rate(clki->clk);
+-			break;
+-		}
+-
+-	}
++	clk_freq = ufs_qcom_core_clk_freq(hba, is_pre_scale_up, freq);
+ 
+-cfg_timers:
+ 	/* If frequency is smaller than 1MHz, set to 1MHz */
+ 	if (clk_freq < DEFAULT_CLK_RATE_HZ)
+ 		clk_freq = DEFAULT_CLK_RATE_HZ;
+ 
+ 	core_clk_cycles_per_us = clk_freq / USEC_PER_SEC;
++
++	/* In turbo mode SYS1CLK_1US counts at half the core clock rate */
++	if (ufs_qcom_is_turbo_freq(host, clk_freq))
++		core_clk_cycles_per_us = DIV_ROUND_UP(core_clk_cycles_per_us, 2);
++
+ 	if (ufshcd_readl(hba, REG_UFS_SYS1CLK_1US) != core_clk_cycles_per_us) {
+ 		ufshcd_writel(hba, core_clk_cycles_per_us, REG_UFS_SYS1CLK_1US);
+ 		/*
+@@ -720,6 +781,12 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
+ 
+ 	switch (status) {
+ 	case PRE_CHANGE:
++		/* The link starts up with the clocks at their maximum frequency */
++		err = ufs_qcom_set_turbo(hba, ufs_qcom_is_turbo_freq(host,
++				ufs_qcom_core_clk_freq(hba, false, ULONG_MAX)));
++		if (err)
++			return err;
++
+ 		if (ufs_qcom_cfg_timers(hba, false, ULONG_MAX)) {
+ 			dev_err(hba->dev, "%s: ufs_qcom_cfg_timers() failed\n",
+ 				__func__);
+@@ -1583,6 +1650,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 
+ 	/* Make a two way bind between the qcom host and the hba */
+ 	host->hba = hba;
++	host->turbo_mode = drvdata && drvdata->turbo_mode;
+ 	ufshcd_set_variant(hba, host);
+ 
+ 	/* Setup the optional reset control of HCI */
+@@ -1729,15 +1797,15 @@ static void ufs_qcom_fw_managed_exit(struct ufs_hba *hba)
+  *
+  * @hba: host controller instance
+  * @cycles_in_1us: No of cycles in 1us to be configured
++ * @cycles_in_40ns: No of cycles in 40ns, or 0 to derive it from @cycles_in_1us
+  *
+  * Returns error if dme get/set configuration for 40ns fails
+  * and returns zero on success.
+  */
+ static int ufs_qcom_set_clk_40ns_cycles(struct ufs_hba *hba,
+-					u32 cycles_in_1us)
++					u32 cycles_in_1us, u32 cycles_in_40ns)
+ {
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+-	u32 cycles_in_40ns;
+ 	u32 reg;
+ 	int err;
+ 
+@@ -1749,6 +1817,9 @@ static int ufs_qcom_set_clk_40ns_cycles(struct ufs_hba *hba,
+ 	if (host->hw_ver.major < 4)
+ 		return 0;
+ 
++	if (cycles_in_40ns)
++		goto set_40ns_cycles;
++
+ 	/*
+ 	 * Generic formulae for cycles_in_40ns = (freq_unipro/25) is not
+ 	 * applicable for all frequencies. For ex: ceil(37.5 MHz/25) will
+@@ -1785,6 +1856,7 @@ static int ufs_qcom_set_clk_40ns_cycles(struct ufs_hba *hba,
+ 		return -EINVAL;
+ 	}
+ 
++set_40ns_cycles:
+ 	err = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES), &reg);
+ 	if (err)
+ 		return err;
+@@ -1795,46 +1867,78 @@ static int ufs_qcom_set_clk_40ns_cycles(struct ufs_hba *hba,
+ 	return ufshcd_dme_set(hba, UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES), reg);
+ }
+ 
++/*
++ * UniPro core clock cycle counts in turbo mode. These are not derived from
++ * the clock frequency; the values come from Qualcomm's downstream driver.
++ */
++static const struct ufs_qcom_turbo_cycles {
++	unsigned long freq;
++	u32 cycles_in_1us;
++	u32 cycles_in_40ns;
++} ufs_qcom_turbo_cycles[] = {
++	{ 600000000, 300, 12 },
++	{ 806400000, 202, 9 },
++	{ 850000000, 213, 9 },
++};
++
+ static int ufs_qcom_set_core_clk_ctrl(struct ufs_hba *hba, bool is_scale_up, unsigned long freq)
+ {
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 	struct list_head *head = &hba->clk_list_head;
+ 	struct ufs_clk_info *clki;
+-	u32 cycles_in_1us = 0;
++	unsigned long clk_freq = 0;
++	u32 cycles_in_1us;
++	u32 cycles_in_40ns = 0;
+ 	u32 core_clk_ctrl_reg;
+-	unsigned long clk_freq;
+-	int err;
++	int err, i;
+ 
+ 	if (hba->use_pm_opp && freq != ULONG_MAX) {
+ 		clk_freq = ufs_qcom_opp_freq_to_clk_freq(hba, freq, "core_clk_unipro");
+-		if (clk_freq) {
+-			cycles_in_1us = ceil(clk_freq, HZ_PER_MHZ);
++		if (clk_freq)
+ 			goto set_core_clk_ctrl;
+-		}
+ 	}
+ 
+ 	list_for_each_entry(clki, head, list) {
+ 		if (!IS_ERR_OR_NULL(clki->clk) &&
+ 		    !strcmp(clki->name, "core_clk_unipro")) {
+ 			if (!clki->max_freq) {
+-				cycles_in_1us = 150; /* default for backwards compatibility */
++				/* default for backwards compatibility */
++				clk_freq = 150 * HZ_PER_MHZ;
+ 				break;
+ 			}
+ 
+ 			if (freq == ULONG_MAX) {
+-				cycles_in_1us = ceil(clki->max_freq, HZ_PER_MHZ);
++				clk_freq = clki->max_freq;
+ 				break;
+ 			}
+ 
+ 			if (is_scale_up)
+-				cycles_in_1us = ceil(clki->max_freq, HZ_PER_MHZ);
++				clk_freq = clki->max_freq;
+ 			else
+-				cycles_in_1us = ceil(clk_get_rate(clki->clk), HZ_PER_MHZ);
++				clk_freq = clk_get_rate(clki->clk);
+ 			break;
+ 		}
+ 	}
+ 
+ set_core_clk_ctrl:
++	cycles_in_1us = ceil(clk_freq, HZ_PER_MHZ);
++
++	if (ufs_qcom_is_turbo_freq(host, clk_freq)) {
++		for (i = 0; i < ARRAY_SIZE(ufs_qcom_turbo_cycles); i++) {
++			if (ufs_qcom_turbo_cycles[i].freq == clk_freq)
++				break;
++		}
++
++		if (i == ARRAY_SIZE(ufs_qcom_turbo_cycles)) {
++			dev_err(hba->dev, "UNIPRO turbo clk freq %lu Hz not supported\n",
++				clk_freq);
++			return -EINVAL;
++		}
++
++		cycles_in_1us = ufs_qcom_turbo_cycles[i].cycles_in_1us;
++		cycles_in_40ns = ufs_qcom_turbo_cycles[i].cycles_in_40ns;
++	}
++
+ 	err = ufshcd_dme_get(hba,
+ 			    UIC_ARG_MIB(DME_VS_CORE_CLK_CTRL),
+ 			    &core_clk_ctrl_reg);
+@@ -1864,13 +1968,21 @@ static int ufs_qcom_set_core_clk_ctrl(struct ufs_hba *hba, bool is_scale_up, uns
+ 		return err;
+ 
+ 	/* Configure unipro core clk 40ns attribute */
+-	return ufs_qcom_set_clk_40ns_cycles(hba, cycles_in_1us);
++	return ufs_qcom_set_clk_40ns_cycles(hba, cycles_in_1us, cycles_in_40ns);
+ }
+ 
+ static int ufs_qcom_clk_scale_up_pre_change(struct ufs_hba *hba, unsigned long freq)
+ {
++	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 	int ret;
+ 
++	/* Enter turbo mode before raising the clocks into it */
++	if (ufs_qcom_is_turbo_freq(host, ufs_qcom_core_clk_freq(hba, true, freq))) {
++		ret = ufs_qcom_set_turbo(hba, true);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = ufs_qcom_cfg_timers(hba, true, freq);
+ 	if (ret) {
+ 		dev_err(hba->dev, "%s ufs cfg timer failed\n", __func__);
+@@ -1908,8 +2020,16 @@ static int ufs_qcom_clk_scale_down_pre_change(struct ufs_hba *hba)
+ 
+ static int ufs_qcom_clk_scale_down_post_change(struct ufs_hba *hba, unsigned long freq)
+ {
++	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 	int ret;
+ 
++	/* Leave turbo mode after lowering the clocks out of it */
++	if (!ufs_qcom_is_turbo_freq(host, ufs_qcom_core_clk_freq(hba, false, freq))) {
++		ret = ufs_qcom_set_turbo(hba, false);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = ufs_qcom_cfg_timers(hba, false, freq);
+ 	if (ret) {
+ 		dev_err(hba->dev, "%s: ufs_qcom_cfg_timers() failed\n",	__func__);
+@@ -2514,6 +2634,9 @@ static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
+ 	case 403000000:
+ 		gear = UFS_HS_G5;
+ 		break;
++	case 850000000:
++	case 806400000:
++	case 600000000:
+ 	case 300000000:
+ 		gear = UFS_HS_G4;
+ 		break;
+@@ -3011,6 +3134,15 @@ static const struct ufs_qcom_drvdata ufs_qcom_milos_drvdata = {
+ 	.no_phy_retention = true,
+ };
+ 
++static const struct ufs_qcom_drvdata ufs_qcom_sm8450_drvdata = {
++	.no_phy_retention = true,
++};
++
++static const struct ufs_qcom_drvdata ufs_qcom_sm8475_drvdata = {
++	.no_phy_retention = true,
++	.turbo_mode = true,
++};
++
+ static const struct ufs_qcom_drvdata ufs_qcom_sm8550_drvdata = {
+ 	.quirks = UFSHCD_QUIRK_BROKEN_LSDBS_CAP,
+ 	.no_phy_retention = true,
+@@ -3023,6 +3155,8 @@ static const struct ufs_qcom_drvdata ufs_qcom_sa8255p_drvdata = {
+ static const struct of_device_id ufs_qcom_of_match[] __maybe_unused = {
+ 	{ .compatible = "qcom,ufshc" },
+ 	{ .compatible = "qcom,milos-ufshc", .data = &ufs_qcom_milos_drvdata },
++	{ .compatible = "qcom,sm8450-ufshc", .data = &ufs_qcom_sm8450_drvdata },
++	{ .compatible = "qcom,sm8475-ufshc", .data = &ufs_qcom_sm8475_drvdata },
+ 	{ .compatible = "qcom,sm8550-ufshc", .data = &ufs_qcom_sm8550_drvdata },
+ 	{ .compatible = "qcom,sm8650-ufshc", .data = &ufs_qcom_sm8550_drvdata },
+ 	{ .compatible = "qcom,sa8255p-ufshc", .data = &ufs_qcom_sa8255p_drvdata },
+diff --git a/drivers/ufs/host/ufs-qcom.h b/drivers/ufs/host/ufs-qcom.h
+index 1a20e007a..6060cb50d 100644
+--- a/drivers/ufs/host/ufs-qcom.h
++++ b/drivers/ufs/host/ufs-qcom.h
+@@ -28,6 +28,7 @@
+ /* bit and mask definitions for PA_VS_CLK_CFG_REG attribute */
+ #define PA_VS_CLK_CFG_REG      0x9004
+ #define PA_VS_CLK_CFG_REG_MASK GENMASK(8, 0)
++#define PA_VS_CLK_CFG_REG_HW_CGC_EN	BIT(8)
+ 
+ /* bit and mask definitions for DL_VS_CLK_CFG attribute */
+ #define DL_VS_CLK_CFG          0xA00B
+@@ -192,6 +193,9 @@ enum {
+ /* bit definition for UFS_UFS_TEST_BUS_CTRL_n */
+ #define TEST_BUS_SUB_SEL_MASK	GENMASK(4, 0)  /* All XXX_SEL fields are 5 bits wide */
+ 
++/* bit definition for UFS_TEST_BUS_CTRL_2 */
++#define TEST_BUS_CTRL_2_HCI_SEL_TURBO	BIT(4)
++
+ /* bit definition for UFS Shared ICE config */
+ #define UFS_QCOM_CAP_ICE_CONFIG BIT(0)
+ 
+@@ -223,6 +227,9 @@ enum {
+ #define UNIPRO_CORE_CLK_FREQ_201_5_MHZ         202
+ #define UNIPRO_CORE_CLK_FREQ_403_MHZ           403
+ 
++/* Highest UFS core clock frequency at the NOM (non-turbo) voltage corner */
++#define UFS_QCOM_NOM_FREQ	(300 * HZ_PER_MHZ)
++
+ /* TX_HSG1_SYNC_LENGTH attr value */
+ #define PA_TX_HSG1_SYNC_LENGTH_VAL	0x4A
+ 
+@@ -334,6 +341,7 @@ struct ufs_qcom_host {
+ 	struct clk_bulk_data *clks;
+ 	u32 num_clks;
+ 	bool is_lane_clks_enabled;
++	bool turbo_mode;
+ 
+ 	struct icc_path *icc_ddr;
+ 	struct icc_path *icc_cpu;
+@@ -369,6 +377,8 @@ struct ufs_qcom_host {
+ struct ufs_qcom_drvdata {
+ 	enum ufshcd_quirks quirks;
+ 	bool no_phy_retention;
++	/* core clocks above UFS_QCOM_NOM_FREQ need the turbo configuration */
++	bool turbo_mode;
+ 	const struct ufs_hba_variant_ops *vops;
+ };
+ 

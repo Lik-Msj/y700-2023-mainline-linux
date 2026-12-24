@@ -113,9 +113,9 @@ For full hardware parity (upright rotated camera preview, race-free debounced au
 
 ### 3.4 Recommended Runtime Tuning
 
-- **Adreno 730 GTK4 resize stability**: Export `TU_DEBUG=flushall` in `/etc/environment` to prevent dynamic slice flicker when resizing GTK4 windows on GNOME Wayland.
+- **Adreno 730 GTK4 & Turnip**: On Linux `7.3.11` with `patches/kernel/0009` + Mesa `26.2.4`, global `TU_DEBUG=flushall` is **no longer needed** (zero GTK4 text artifacts verified, unlocking full Turnip Vulkan performance).
 - **WCN6855 PCIe ASPM**: Disable `L1.1` / `L1.2` ASPM substates on the WCN6855 PCIe link via a udev rule or systemd unit to eliminate PCIe correctable warnings.
-- **Wall Clock**: `pmk8350_rtc` is HLOS read-only; keep `systemd-timesyncd` enabled.
+- **Hardware Writable RTC**: `pmk8350_rtc` now writes its 4-byte wall-clock offset into `pmk8350_sdam_2@0x74`, restoring real wall-clock time at kernel `t=0.21s` across cold reboots; keep `systemd-timesyncd` enabled to sync initial offset and drift.
 
 ---
 

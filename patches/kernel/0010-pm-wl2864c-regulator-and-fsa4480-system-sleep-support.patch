@@ -1,0 +1,339 @@
+From: CodeCodeV <dev@codecodev.com>
+Subject: [PATCH] regulator/typec: WL2864C camera PMIC and FSA4480 USB-C audio mux system-sleep PM support
+
+---
+diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
+index 9e4d3b859..8f0f67f25 100644
+--- a/drivers/regulator/Kconfig
++++ b/drivers/regulator/Kconfig
+@@ -1897,4 +1897,11 @@ config REGULATOR_QCOM_LABIBB
+ 	  boost regulator and IBB can be used as a negative boost regulator
+ 	  for LCD display panel.
+ 
++config REGULATOR_WL2864C
++	tristate "Will Semiconductor WL2864C regulators"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Seven independently controlled camera supply LDOs.
++
+ endif
+diff --git a/drivers/regulator/Makefile b/drivers/regulator/Makefile
+index 5a764cec8..e943ff3df 100644
+--- a/drivers/regulator/Makefile
++++ b/drivers/regulator/Makefile
+@@ -220,3 +220,5 @@ obj-$(CONFIG_REGULATOR_WM8400) += wm8400-regulator.o
+ obj-$(CONFIG_REGULATOR_WM8994) += wm8994-regulator.o
+ 
+ ccflags-$(CONFIG_REGULATOR_DEBUG) += -DDEBUG
++
++obj-$(CONFIG_REGULATOR_WL2864C) += wl2864c-regulator.o
+diff --git a/drivers/regulator/wl2864c-regulator.c b/drivers/regulator/wl2864c-regulator.c
+new file mode 100644
+index 000000000..223285b88
+--- /dev/null
++++ b/drivers/regulator/wl2864c-regulator.c
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* WL2864C: register interface from Will Semiconductor datasheet Rev 1.4. */
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/regulator/driver.h>
++
++struct wl2864c {
++	struct regmap *regmap;
++	struct regulator_bulk_data supplies[2];
++	bool supplies_off;
++};
++
++static const struct regulator_ops wl2864c_ops = {
++	.enable = regulator_enable_regmap,
++	.disable = regulator_disable_regmap,
++	.is_enabled = regulator_is_enabled_regmap,
++	.list_voltage = regulator_list_voltage_linear,
++	.map_voltage = regulator_map_voltage_linear,
++	.get_voltage_sel = regulator_get_voltage_sel_regmap,
++	.set_voltage_sel = regulator_set_voltage_sel_regmap,
++};
++#define WL_LDO(n, min)                            \
++	{                                         \
++		.name = "ldo" #n,                 \
++		.of_match = "ldo" #n,             \
++		.regulators_node = "regulators",  \
++		.id = (n) - 1,                    \
++		.ops = &wl2864c_ops,              \
++		.type = REGULATOR_VOLTAGE,        \
++		.owner = THIS_MODULE,             \
++		.n_voltages = (n) < 3 ? 97 : 249, \
++		.min_uV = min,                    \
++		.uV_step = 12500,                 \
++		.vsel_reg = (n) + 2,              \
++		.vsel_mask = 0xff,                \
++		.enable_reg = 0x0e,               \
++		.enable_mask = BIT((n) - 1),      \
++		.enable_time = 1000,              \
++	}
++static const struct regulator_desc wl2864c_desc[] = {
++	WL_LDO(1, 600000),  WL_LDO(2, 600000),	WL_LDO(3, 1200000),
++	WL_LDO(4, 1200000), WL_LDO(5, 1200000), WL_LDO(6, 1200000),
++	WL_LDO(7, 1200000),
++};
++static const struct regmap_config wl2864c_regmap = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x0f,
++};
++
++static int wl2864c_init_regs(struct regmap *regmap)
++{
++	int ret, i;
++
++	/* Board-qualified output current limits and active discharge. */
++	ret = regmap_write(regmap, 0x01, 0x2f);
++	if (ret)
++		return ret;
++	ret = regmap_write(regmap, 0x02, 0);
++	if (ret)
++		return ret;
++	/* Independent software control, as in the board's vendor power driver. */
++	for (i = 0x0a; i <= 0x0e; i++) {
++		ret = regmap_write(regmap, i, 0);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static void wl2864c_disable_supplies(void *data)
++{
++	struct wl2864c *wl = data;
++
++	if (!wl->supplies_off) {
++		regulator_bulk_disable(ARRAY_SIZE(wl->supplies), wl->supplies);
++		wl->supplies_off = true;
++	}
++}
++
++static int wl2864c_suspend(struct device *dev)
++{
++	struct wl2864c *wl = dev_get_drvdata(dev);
++	unsigned int en = 0;
++	int ret;
++
++	ret = regmap_read(wl->regmap, 0x0e, &en);
++	if (ret || (en & 0x7f))
++		return 0;
++
++	ret = regulator_bulk_disable(ARRAY_SIZE(wl->supplies), wl->supplies);
++	if (!ret)
++		wl->supplies_off = true;
++	return ret;
++}
++
++static int wl2864c_resume(struct device *dev)
++{
++	struct wl2864c *wl = dev_get_drvdata(dev);
++	int ret;
++
++	if (!wl->supplies_off)
++		return 0;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(wl->supplies), wl->supplies);
++	if (ret)
++		return ret;
++
++	wl->supplies_off = false;
++	usleep_range(1000, 1500);
++	return wl2864c_init_regs(wl->regmap);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(wl2864c_pm_ops, wl2864c_suspend, wl2864c_resume);
++
++static int wl2864c_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct regulator_config config = { .dev = dev };
++	struct wl2864c *wl;
++	struct regulator_dev *rdev;
++	unsigned int revision;
++	int ret, i;
++
++	wl = devm_kzalloc(dev, sizeof(*wl), GFP_KERNEL);
++	if (!wl)
++		return -ENOMEM;
++
++	wl->supplies[0].supply = "vdd";
++	wl->supplies[1].supply = "vio";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(wl->supplies), wl->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "control supplies\n");
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(wl->supplies), wl->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "enable control supplies\n");
++
++	ret = devm_add_action_or_reset(dev, wl2864c_disable_supplies, wl);
++	if (ret)
++		return ret;
++
++	wl->regmap = devm_regmap_init_i2c(client, &wl2864c_regmap);
++	if (IS_ERR(wl->regmap))
++		return PTR_ERR(wl->regmap);
++	config.regmap = wl->regmap;
++
++	ret = regmap_read(wl->regmap, 0, &revision);
++	if (ret)
++		return dev_err_probe(dev, ret, "chip revision\n");
++
++	ret = wl2864c_init_regs(wl->regmap);
++	if (ret)
++		return ret;
++
++	i2c_set_clientdata(client, wl);
++
++	for (i = 0; i < ARRAY_SIZE(wl2864c_desc); i++) {
++		rdev = devm_regulator_register(dev, &wl2864c_desc[i], &config);
++		if (IS_ERR(rdev))
++			return dev_err_probe(dev, PTR_ERR(rdev),
++					     "register LDO%d\n", i + 1);
++	}
++	dev_info(dev, "WL2864C revision %#x\n", revision);
++	return 0;
++}
++static const struct of_device_id wl2864c_of_match[] = {
++	{ .compatible = "willsemi,wl2864c" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, wl2864c_of_match);
++static struct i2c_driver wl2864c_driver = {
++	.driver = {
++		.name = "wl2864c",
++		.of_match_table = wl2864c_of_match,
++		.pm = pm_sleep_ptr(&wl2864c_pm_ops),
++	},
++	.probe = wl2864c_probe,
++};
++module_i2c_driver(wl2864c_driver);
++MODULE_DESCRIPTION("Will Semiconductor WL2864C regulators");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/usb/typec/mux/fsa4480.c b/drivers/usb/typec/mux/fsa4480.c
+index e05ab3c10..bcdeb90e7 100644
+--- a/drivers/usb/typec/mux/fsa4480.c
++++ b/drivers/usb/typec/mux/fsa4480.c
+@@ -5,10 +5,12 @@
+  */
+ 
+ #include <linux/bits.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/pm.h>
+ #include <linux/regmap.h>
+ #include <linux/usb/typec_dp.h>
+ #include <linux/usb/typec_mux.h>
+@@ -59,6 +61,7 @@ struct fsa4480 {
+ 	struct typec_mux_dev *mux;
+ 
+ 	struct regmap *regmap;
++	struct gpio_desc *audio_mux_gpio;
+ 
+ 	enum typec_orientation orientation;
+ 	unsigned long mode;
+@@ -66,6 +69,8 @@ struct fsa4480 {
+ 
+ 	u8 cur_enable;
+ 	bool swap_sbu_lanes;
++	bool suspended;
++	bool pending_update;
+ };
+ 
+ static const struct regmap_config fsa4480_regmap_config = {
+@@ -82,6 +87,11 @@ static int fsa4480_set(struct fsa4480 *fsa)
+ 	u8 enable = FSA4480_ENABLE_DEVICE;
+ 	u8 sel = 0;
+ 
++	if (fsa->suspended) {
++		fsa->pending_update = true;
++		return 0;
++	}
++
+ 	if (fsa->swap_sbu_lanes)
+ 		reverse = !reverse;
+ 
+@@ -124,6 +134,10 @@ static int fsa4480_set(struct fsa4480 *fsa)
+ 	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
+ 	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+ 
++	if (fsa->audio_mux_gpio)
++		gpiod_set_value_cansleep(fsa->audio_mux_gpio,
++					 !!(enable & FSA4480_ENABLE_AGND));
++
+ 	/* Start AUDIO JACK DETECTION to setup MIC, AGND & Sense muxes */
+ 	if (enable & FSA4480_ENABLE_AGND)
+ 		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
+@@ -271,6 +285,12 @@ static int fsa4480_probe(struct i2c_client *client)
+ 	if (ret && ret != -ENODEV)
+ 		return dev_err_probe(dev, ret, "Failed to get regulator\n");
+ 
++	fsa->audio_mux_gpio = devm_gpiod_get_optional(dev, "audio-mux",
++						      GPIOD_OUT_LOW);
++	if (IS_ERR(fsa->audio_mux_gpio))
++		return dev_err_probe(dev, PTR_ERR(fsa->audio_mux_gpio),
++				     "Failed to get audio-mux gpio\n");
++
+ 	ret = regmap_read(fsa->regmap, FSA4480_DEVICE_ID, &val);
+ 	if (ret)
+ 		return dev_err_probe(dev, -ENODEV, "FSA4480 not found\n");
+@@ -328,6 +348,38 @@ static void fsa4480_remove(struct i2c_client *client)
+ 	typec_switch_unregister(fsa->sw);
+ }
+ 
++static int fsa4480_suspend(struct device *dev)
++{
++	struct fsa4480 *fsa = dev_get_drvdata(dev);
++
++	mutex_lock(&fsa->lock);
++	fsa->suspended = true;
++	mutex_unlock(&fsa->lock);
++
++	return 0;
++}
++
++static int fsa4480_resume(struct device *dev)
++{
++	struct fsa4480 *fsa = dev_get_drvdata(dev);
++	int ret = 0;
++
++	mutex_lock(&fsa->lock);
++	fsa->suspended = false;
++	if (fsa->pending_update) {
++		ret = fsa4480_set(fsa);
++		if (!ret || ret == -EOPNOTSUPP) {
++			fsa->pending_update = false;
++			ret = 0;
++		}
++	}
++	mutex_unlock(&fsa->lock);
++
++	return ret;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(fsa4480_pm_ops, fsa4480_suspend, fsa4480_resume);
++
+ static const struct i2c_device_id fsa4480_table[] = {
+ 	{ .name = "fsa4480" },
+ 	{ }
+@@ -344,6 +396,7 @@ static struct i2c_driver fsa4480_driver = {
+ 	.driver = {
+ 		.name = "fsa4480",
+ 		.of_match_table = fsa4480_of_table,
++		.pm = pm_sleep_ptr(&fsa4480_pm_ops),
+ 	},
+ 	.probe		= fsa4480_probe,
+ 	.remove		= fsa4480_remove,

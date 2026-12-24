@@ -261,6 +261,11 @@
 			no-map;
 		};
 
+		iris_secure_arp_mem: memory@b0200000 {
+			reg = <0x0 0xb0200000 0x0 0x200000>;
+			no-map;
+		};
+
 		ramoops@b0000000 {
 			compatible = "ramoops";
 			reg = <0x0 0xb0000000 0x0 0x200000>;
@@ -636,14 +641,14 @@
 };
 
 &gpu_opp_table {
-	/*
-	 * Android lists 900 MHz at TURBO_L1, but short tests showed no
-	 * repeatable gain over 862 MHz and higher GPU temperatures.
-	 * Revisit it with sustained workloads and external cooling.
-	 */
 	opp-862000000 {
 		opp-hz = /bits/ 64 <862000000>;
 		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+	};
+
+	opp-900000000 {
+		opp-hz = /bits/ 64 <900000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
 	};
 };
 
@@ -659,6 +664,10 @@
 			<&mmss_noc MASTER_VIDEO 0 &mc_virt SLAVE_EBI1 0>;
 	dma-coherent;
 	status = "okay";
+
+	secure-arp {
+		memory-region = <&iris_secure_arp_mem>;
+	};
 };
 
 &qup_spi4_data_clk {
@@ -1217,7 +1226,15 @@
 };
 
 &pmk8350_rtc {
+	nvmem-cells = <&rtc_offset>;
+	nvmem-cell-names = "offset";
 	status = "okay";
+};
+
+&pmk8350_sdam_2 {
+	rtc_offset: rtc-offset@74 {
+		reg = <0x74 0x4>;
+	};
 };
 
 &pmk8350_vadc {
@@ -1484,21 +1501,8 @@
 	status = "okay";
 };
 
-&gcc {
-	power-domains = <&rpmhpd RPMHPD_CX>;
-};
 
 &ufs_mem_hc {
-	/*
-	 * Use OPP table with RPMHPD_CX required-opps (propagated through
-	 * UFS_PHY_GDSC -> GCC parent CX). On SM8475 (TB320FC), HS-G4 at
-	 * 300 MHz requires CX TURBO (384); NOM (256) causes UniPro DL
-	 * NAC/replay timeout once icc_sync_state() releases DDR from 3196 MHz.
-	 */
-	/delete-property/ freq-table-hz;
-	required-opps = <&rpmhpd_opp_turbo>;
-	operating-points-v2 = <&ufs_opp_table>;
-
 	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
 
 	vcc-supply = <&pm8350_l7>;
@@ -1507,46 +1511,6 @@
 	vccq-max-microamp = <1200000>;
 
 	status = "okay";
-
-	ufs_opp_table: opp-table {
-		compatible = "operating-points-v2";
-
-		opp-75000000 {
-			opp-hz = /bits/ 64 <75000000>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <75000000>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>;
-			required-opps = <&rpmhpd_opp_low_svs>;
-		};
-
-		opp-150000000 {
-			opp-hz = /bits/ 64 <150000000>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <150000000>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>;
-			required-opps = <&rpmhpd_opp_nom>;
-		};
-
-		opp-300000000 {
-			opp-hz = /bits/ 64 <300000000>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <300000000>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>,
-				 /bits/ 64 <0>;
-			required-opps = <&rpmhpd_opp_turbo>;
-		};
-	};
 };
 
 &ufs_mem_phy {

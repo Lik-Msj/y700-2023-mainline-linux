@@ -2,7 +2,7 @@
 
 [English](TUNING-NOTES.md) | 简体中文
 
-本文整理了几项在**联想拯救者 Y700 二代（`TB320FC`）**真机（Linux `7.3.0-rc3` + Ubuntu 26.04.1 LTS ARM64 GNOME 50.1 Wayland + Mesa `26.2.4` Turnip）上实测验证的底层运行参数与踩坑记录，供按 [MANUAL-INSTALL.zh-CN.md](MANUAL-INSTALL.zh-CN.md) 自行折腾的开发者参考。
+本文整理了几项在**联想拯救者 Y700 二代（`TB320FC`）**真机（**Linux `7.3.11`** + Ubuntu 26.04.1 LTS ARM64 GNOME 50.1 Wayland + Mesa `26.2.4` Turnip）上实测验证的底层运行参数与踩坑记录，供按 [MANUAL-INSTALL.zh-CN.md](MANUAL-INSTALL.zh-CN.md) 自行折腾的开发者参考。
 
 ---
 
@@ -41,11 +41,13 @@ Chromium / Brave 复用预导出的 `NativePixmap` 缓冲池，会在 `libva-v4l
 
 ---
 
-## 2. 144 Hz Wayland 下 GTK4 / 窗口缩放防闪屏（`TU_DEBUG=flushall`）
+## 2. Adreno 730 `900 MHz`（`TURBO_L1`）与摘除全局 `TU_DEBUG=flushall`
 
-在 Adreno 730 搭配 Mesa `26.2.x` Turnip 运行 144 Hz Wayland 桌面时，快速拖拽缩放 GTK4 或 Electron 窗口（如 GNOME 设置、VS Code）偶发文字截断或局部条纹闪烁，成因与高刷动态尺寸变更时的 Tile 缓存异步刷新有关。
+早期 `7.3.0-rc3` 阶段曾在 `/etc/environment` 全局配置 `TU_DEBUG=flushall` 以规避 Adreno 730 Turnip 下 GTK4 动态缩放文字残影。在 **Linux `7.3.11` + `patches/kernel/0009`**（补齐 Adreno 730 UBWC `SP_NC_MODE_CNTL` 恢复与 GMU HFI/死锁修复）配合 Mesa `26.2.4` Turnip 上实测：
 
-在桌面会话环境中启用 `TU_DEBUG=flushall` 即可消除窗口缩放与文字闪烁。若追求全屏 3D/PC 游戏的极限 Vulkan 帧率，建议仅对桌面合成器与日常桌面应用开启，游戏进程中取消该变量。
+- **摘除全局 `TU_DEBUG=flushall` 后，桌面 GTK4 应用（设置、文件管理器、浏览器、相机）已无文字残影或条纹**，同时消除每次 Vulkan 绘制后的强制 UCHE/CCU 全刷开销；
+- 叠加解锁 Adreno 730 **`900 MHz`（`TURBO_L1`）**，同机离屏 `glmark2` 基准下 GLES 综合分提升 **`+31.8%`**（`337 → 444`，`[build]` 几何上传 `320 → 799 FPS`），Turnip Vulkan `[build]` 提升 **`+16.5%`**（`502 → 585 FPS`）。
+- 若你在较老版本 Mesa 上遇到 GTK4 异常，仍可单独在 `~/.config/environment.d/` 按需重新开启 `TU_DEBUG=flushall`。
 
 ---
 
@@ -74,11 +76,13 @@ Chromium / Brave 复用预导出的 `NativePixmap` 缓冲池，会在 `libva-v4l
 
 ---
 
-## 5. Adreno 730 内核稳定性修复（`patches/kernel/0009–0011`）
+## 5. VPU20 硬件编码、PMK8350 硬件可写 RTC、UFS `850 MHz` 与 Adreno 730 稳定性修复（`0001 / 0005 / 0008–0010`）
 
-- **UBWC 计算着色器 / DXVK 宏块花屏修复（`0009`）**：Adreno 730（`SM8475` / LPDDR5 HBB 16）在原有初始化顺序中 `a6xx_set_hwcg()` 早于 `a6xx_set_ubwc_config()` 执行，导致 `USPTP` 内 `SP_NC_MODE_CNTL` 停留在默认值 `0x2`（HBB 14），且 `a7xx_pwrup_reglist` 漏掉了抢占/唤醒后的 `SP_NC_MODE_CNTL` 恢复。补丁 `0009` 调整初始化顺序并加入 `a730_pwrup_reglist`，彻底消除计算着色器与 DXVK 游戏的横向条纹花屏（实测计算写入校验误码率由 5.5%–20% 降至 `0.00%`）。
-- **GMU HFI 中断竞态与 SMMU 故障转储死锁修复（`0010`）**：`a6xx_hfi_irq()` 此前将 `GMU2HOST_INTR_INFO` 全位写回 `INTR_CLR`，并发清掉轮询中的 `MSGQ`/OOB 应答位导致 `HFI_H2F_MSG_GX_BW_PERF_VOTE` 1 秒超时与响应队列错位；同时 `adreno_fault_handler()` 在获取 `gpu->lock` 前重置 `fault_coredump_done`，与持锁恢复线程 `gpu-worker` 形成 AB-BA 永久 `D` 态死锁并阻塞 `s2idle`。补丁 `0010` 将中断确认收敛到 `A6XX_HFI_IRQ_MASK`、在 GMU 启动阶段提前屏蔽并回读 `GMU2HOST_INTR_MASK`，并将故障同步改为有界 `wait_on_bit_timeout(2000ms)` 单次重试与 `mutex_trylock` / 非阻塞 runtime PM（实测 40+ 轮 GMU 休眠唤醒与 48 次调频后 `hfi` 异常中断为 `0`，`dmesg` 零超时）。
-- **摄像头稳压器与 Type-C 模拟开关休眠电源管理（`0011`）**：为 `wl2864c-regulator` 增加休眠断电与唤醒恢复，为 `fsa4480` 增加 `SYSTEM_SLEEP_PM_OPS` 以延迟处理 `i2c-1` 挂起期间到达的 UCSI 回调，消除休眠期 I2C 告警。
+- **自研洁净版 VPU20 硬件编码（`0005`）**：使用独立 **`2 MiB no-map`** 静态 Secure ARP 物理池（`0xb0200000` → IOVA `0x1000000..0x1200000`，`iris_secure_arp.c`），完整保留 `&iris` `dma-coherent`（1080p H.264 `149 FPS`、1080p HEVC `242 FPS`、4K HEVC `79.1 FPS`、VA-API HEVC `246.9 FPS`）。注意 `vpu20_4v.mbn` 要求编码宽度按 128 像素对齐。详见 **[VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md](VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md)**。
+- **PMK8350 硬件可写 RTC（`0001`）**：通过 `pmk8350_sdam_2` 的 `rtc-offset@74` 持久保存 4 字节偏移，跨冷重启与 10 秒强重启保真，内核 `t=0.21s` 直接还原真实 2026 年时间。详见 **[VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md](VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md)**。
+- **UFS `850 MHz` Turbo 与 USB 插电唤醒（`0008`）**：解锁 UFS `850 MHz` 频点（冷读 `1,407–1,619 MB/s`、直写 `474–798 MB/s`，经 `s2idle` 唤醒 SHA-256 校验零错），并在 `qcom_battmgr` 补齐 USB 插电唤醒源。
+- **Adreno 730 UBWC 花屏与 GMU HFI/死锁修复（`0009`）**：修正 `a6xx_set_ubwc_config()` 顺序并加入 `a730_pwrup_reglist`（计算误码率 `0.00%`），收敛 `a6xx_hfi_irq()` 中断确认至 `A6XX_HFI_IRQ_MASK`（`0` 次异常 `hfi` 中断），消除 `adreno_fault_handler()` AB-BA 死锁。
+- **摄像头稳压器与 Type-C 开关休眠 PM（`0010`）**：为 `wl2864c-regulator` 与 `fsa4480` 补齐 `SYSTEM_SLEEP_PM_OPS`。
 
 ---
 
@@ -90,6 +94,6 @@ Chromium / Brave 复用预导出的 `NativePixmap` 缓冲池，会在 `libva-v4l
 
 ---
 
-## 想了解完整的整机定制方案？
+## 想进一步了解完整整机工程？
 
-本文记录的是面向 DIY 编译者的底层调优参考。若想了解我们在整机桌面交互、原生 GTK4 硬件控制中心、GNOME 50 快捷磁贴、磨砂软键盘与原生 ARM64 微信输入法、触控三摄相机、放大字号 SteamOS 性能浮窗等方面的完整定制内容，并观看 6 支真机录屏演示，欢迎访问 **[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)**。
+受限于版权与安全性边界，本 GitHub 仓库仅发布开源内核补丁与 DIY 技术文档。若想进一步了解我们在 Y700 Linux 整机系统上的完整功能设计、实机演示视频与更新进度，请访问 **[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)**。

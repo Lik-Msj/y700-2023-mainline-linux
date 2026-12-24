@@ -1,9 +1,5 @@
 From: CodeCodeV <dev@codecodev.com>
-Subject: [PATCH] input: aw86927: add 8V SRAM HD waveforms, BEMF F0 calibration, ADC & stereo RTP
-
-Upgrade dual X-axis AW86927 LRA driver with SRAM waveform loading, hardware
-BEMF resonant F0 auto-calibration, VBAT/impedance ADC readback, and 24 kHz
-PCM RTP streaming while preserving EV_FF compatibility.
+Subject: [PATCH] Input: aw86927: dual X-axis 8V SRAM HD haptics, BEMF F0 calibration and stereo PCM RTP
 
 ---
 diff --git a/drivers/input/misc/aw86927.c b/drivers/input/misc/aw86927.c
