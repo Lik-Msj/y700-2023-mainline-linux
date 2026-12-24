@@ -1,88 +1,108 @@
-# 自研洁净版 SM8475 VPU20 硬件编码（`2 MiB no-map` 静态 Secure ARP）与 PMK8350 硬件可写 RTC（`sdam_2@0x74`）实战
+# SM8475 VPU20 硬件编码与 PMK8350 可写 RTC 实现记录
 
 [English](VPU20-HW-ENCODE-AND-SDAM-RTC.md) | 简体中文
 
-在**联想拯救者 Y700 二代（2023 / `TB320FC` / 骁龙 8+ Gen 1 `SM8475`）**主线 Linux 移植中，有两项能力此前一直被社区视为高通 TrustZone / PMIC 权限封锁的硬骨头：
+这篇记录在联想拯救者 Y700 二代（`TB320FC` / `SM8475`）主线 Linux `7.3.11` 移植里解决的两个底层问题：
 
-1. **高通 Iris VPU20 Gen2 硬件视频编码**（此前因 `HFI_BUFFER_ARP` 访问 TrustZone 管理的 SMMU 上下文，被迫禁用编码器）；
-2. **PMK8350 硬件可写 RTC 墙钟**（此前 HLOS 侧原始时钟寄存器只读，每次断网冷开机都掉回 `1970-03-13`）。
+1. **VPU20 硬件编码**：Iris 解码早就通了，但一开 H.264 / HEVC 编码，在第 0 帧附近就会触发复位；
+2. **PMK8350 RTC**：联网时时间正常，一断网冷开机就掉回 `1970-03-13`，直接写 PMIC 原始时钟寄存器也不被允许。
 
-在本次 **Linux `7.3.11`** 补丁集（`patches/kernel/0001` 与 `0005`）中，我们以完全洁净的内核方案同时攻克了这两项，并在物理 `TB320FC` 真机上通过全量实测验证。
+对应的内核改动在 `patches/kernel/0001`（设备树）和 `patches/kernel/0005`（`iris_secure_arp.c` 及 Iris 编码接线）。
 
 ---
 
-## 一、自研 `2 MiB no-map` 静态 Secure ARP：打通 VPU20 硬件编码并保留 `dma-coherent`
+## 一、VPU20 硬件编码：2 MiB `no-map` 静态 Secure ARP 内存池
 
-### 为什么此前 VPU20 硬编会直接复位？
+### 为什么编码第一帧就会复位
 
-即使编码普通的非安全 H.264 / HEVC 视频流，联想签名版 `vpu20_4v.mbn` 固件也强制要求分配 `HFI_BUFFER_ARP`，且硬件会通过 TrustZone 所属的 `venus_sec_non_pixel` SMMU 上下文（`SID 0x2184`，`VMID 0x0b`）访问该缓冲区。直接传入普通 HLOS DMA 缓冲会在第 0 帧触发 TrustZone / XPU 保护复位。
+哪怕编码的是普通非加密 H.264 / HEVC 视频流，联想签名版 `vpu20_4v.mbn` 固件依然要求分配 `HFI_BUFFER_ARP`，而且硬件会通过 TrustZone 管理的 `venus_sec_non_pixel` SMMU 上下文（`SID 0x2184`，`VMID 0x0b`）访问这块缓冲。把普通 HLOS DMA 内存递过去，第 0 帧就会触发 TrustZone / XPU 保护复位。
 
-早期过渡做法依赖动态 `dma_alloc_attrs()` 并被迫删掉 `&iris` 的 `dma-coherent`，存在两处明显隐患：
-- Linux 仍保留指向安全物理页的内核线性映射别名，存在推测执行触碰 XPU 的风险；
-- 删掉 `dma-coherent` 会拉低 4K60 / 8K30 高码率硬解的一致性拷贝效率。
+如果为了图省事走动态 `dma_alloc_attrs()` 并顺手去掉 `&iris` 的 `dma-coherent`，会有两个麻烦：
+- 这段已经交给安全 VMID 的物理页还留在 Linux 常规线性映射里；
+- 去掉 `dma-coherent` 会影响高码率 4K60 / 8K30 解码的一致性拷贝路径。
 
-### 我们的洁净架构设计（`iris_secure_arp.c`）
+### 现在的做法（`iris_secure_arp.c`）
 
-1. **独立 `2 MiB no-map` 静态保留物理内存**：
-   - 核查真机 `/proc/iomem` 确认 `ramoops@b0000000..b01fffff` 之后的 `0xb0200000..0xb7ffffff` 为连续 126 MiB 干净空闲内存；
-   - 在 `sm8475-lenovo-asphalt.dts` 中静态划出 `iris_secure_arp_mem: memory@b0200000 { reg = <0x0 0xb0200000 0x0 0x200000>; no-map; };`，彻底排除在内核线性映射之外，零别名隐患。
-2. **一次性 SCM 授权 + 固定 IOVA 窗口 + 异常隔离**：
-   - 驱动探测阶段一次性通过 `qcom_scm_assign_mem()` 完成安全域移交，并固定映射至安全 SMMU 上下文的 `IOVA 0x1000000..0x1200000`，上层通过 `gen_pool` 按需切分；
-   - 若会话异常释放失败，驱动采用**隔离（quarantine）策略**保留该段不再回收，绝不调用危险回滚或触发 `gen_pool_destroy()` 崩溃。
-3. **完整保留 `&iris` `dma-coherent`**：
-   - 4K60 100 Mbps 与 8K30 浏览器硬解快路径零回退。
+1. **划出一块 `2 MiB no-map` 保留物理内存**：
+   - 在我的 `TB320FC` 上核对 `/proc/iomem`，`ramoops@b0000000..b01fffff` 后面 `0xb0200000..0xb7ffffff` 是一段连续的 126 MiB 空闲物理内存；
+   - 在 `sm8475-lenovo-asphalt.dts` 里声明 `iris_secure_arp_mem: memory@b0200000 { reg = <0x0 0xb0200000 0x0 0x200000>; no-map; };`，让这段内存不进入内核线性映射。
+2. **驱动探测时一次性 SCM 授权 + 固定 IOVA 区间**：
+   - probe 阶段通过 `qcom_scm_assign_mem()` 把这 2 MiB 移交给安全域，并映射到安全 SMMU 上下文的半开区间 `[0x01000000, 0x01200000)`，再用 `gen_pool` 按会话切分；
+   - 正常情况下，编码会话结束后把对应的 IOVA 切片归还给内存池。如果固件会话释放失败或安全域状态无法确认，驱动会把该段切片标记隔离、不再复用；设备卸载时如果还有活动或被隔离的切片，会保留上下文直到重启，避免触发非法回收或 `gen_pool_destroy()` 报错。
+3. **保留 `&iris` 的 `dma-coherent`**：
+   - 不改动解码链路的一致性属性。
 
-### `TB320FC` 真机实测数据（Linux `7.3.11`）
+### 在 `TB320FC` 上的测试结果（Linux `7.3.11`）
 
-- 启动内核日志：
-  ```text
-  iris-secure-arp aa00000.video-codec:secure-arp: static no-map secure ARP ready: phys 0x00000000b0200000 (2048 KiB) -> IOVA 0x1000000..0x1200000
-  ```
-- **GStreamer VPU20（`v4l2h264enc` / `v4l2h265enc`）**：
-  - 1080p H.264：**`149.0 FPS`**
-  - 1080p HEVC：**`242.2 FPS`**
-  - 4K HEVC（3840×2160）：**`79.1 FPS`**
-- **FFmpeg VA-API（`h264_vaapi` / `hevc_vaapi`）**：
-  - 1080p H.264 VA-API：**`140.7 FPS`**
-  - 1080p HEVC VA-API：**`246.9 FPS`**
-- **稳定性实测**：
-  - 连续 **10/10** 次会话创建/释放复用，**0 SMMU / ARP / Iris 报错**；
-  - `s2idle` 深度休眠唤醒后执行 VPU20 硬编：**PASS**；
-  - 原生相机 `y700-camera` 录像期间实测 `video_cc_mvs0_gdsc` / `video_cc_mvs0c_gdsc` 硬件电源域由 `off-0 → on` 激活（界面显示 `● HW` 标识）。
-- **芯片物理边界说明**：VPU20 硬件支持 H.264 / HEVC 编码（要求编码宽度按 128 像素对齐）；SM8475 芯片本身不包含 AV1 硬件编解码模块。
+启动日志：
+
+```text
+iris-secure-arp aa00000.video-codec:secure-arp: static no-map secure ARP ready: phys 0x00000000b0200000 (2048 KiB) -> IOVA 0x1000000..0x1200000
+```
+
+编码基准（作为本仓库 VPU20 编码数据的参考位置）：
+- **GStreamer（`v4l2h264enc` / `v4l2h265enc`）**：1080p H.264 `149.0 FPS`，1080p HEVC `242.2 FPS`，4K HEVC（3840×2160）`79.1 FPS`
+- **FFmpeg VA-API（`h264_vaapi` / `hevc_vaapi`）**：1080p H.264 `140.7 FPS`，1080p HEVC `246.9 FPS`
+
+复现与稳定性验证：
+- 连续 10 次会话打开/编码/关闭，无 SMMU / ARP / Iris 报错；
+- `s2idle` 休眠唤醒后再次执行硬件编码通过；
+- 跑 `gst-launch-1.0 videotestsrc num-buffers=120 ! video/x-raw,format=NV12,width=1920,height=1080 ! v4l2h265enc ! fakesink` 时，可以观察到 `/sys/kernel/debug/pm_genpd/pm_genpd_summary` 中 `video_cc_mvs0_gdsc` / `video_cc_mvs0c_gdsc` 从 `off-0` 切到 `on`。
+
+### 已知限制
+
+- 固件要求输出宽度按 **128 像素对齐**；
+- SM8475 芯片没有 AV1 硬件编解码模块；
+- 异常释放被隔离的切片要等重启才会归还，正常会话退出不受影响；
+- `0xb0200000` 是对照 `TB320FC` 的 `/proc/iomem` 选的地址，移植到其他 SM8475 机型前必须重新核对内存布局，不能照抄。
 
 ---
 
 ## 二、PMK8350 硬件可写 RTC（`pmk8350_sdam_2@0x74`）
 
-### PMK8350 上容易踩坑的 `nvmem->size = 0x80` 边界
+### 为什么照抄 `rtc-offset@bc` 会报 `-ERANGE`
 
-SM8475 平台的 PMK8350 原始 RTC 寄存器（`0x6140`）被 TrustZone/AOP 锁为 HLOS 只读。主线 `drivers/rtc/rtc-pm8xxx.c` 原生支持在 SPMI SDAM 中挂一个 4 字节 `nvmem` 单元（`nvmem-cell-names = "offset"`），读写时自动计算 `offset = wall_time - raw_rtc`。
+PMK8350 的原始 RTC 寄存器（`0x6140`）被 TrustZone / AOP 锁成了 HLOS 只读。好在上游 `drivers/rtc/rtc-pm8xxx.c` 本身就支持通过 NVMEM 保存 4 字节时间偏移：
 
-但如果照搬 192 字节 SDAM 机型（如 `PMK8280`/`PMK8550`）的 `rtc-offset@bc`，在 PMK8350 上会**直接报 `-ERANGE` 失败**：
-- `qcom-spmi-sdam.c` 读出 PMK8350 的 `SDAM_SIZE = 4`，因此 `nvmem->size = 4 * 32 = 128 (0x80)`；
-- 上游 `drivers/nvmem/core.c` 在调用读写回调前会校验 `offset > nvmem->size || bytes > nvmem->size - offset`；
-- 任何 `>= 0x7d` 的偏移都会在 `nvmem` 核心层被直接拒绝！
+```text
+读时间：wall_time = raw_rtc + offset
+写时间：offset    = wall_time - raw_rtc
+```
 
-### 零改动上游驱动的干净落点：`0x74..0x77`
+我最开始参考了 `PMK8280` / `PMK8550`（192 字节 SDAM）的 `rtc-offset@bc`，结果在 PMK8350 上直接返回 `-ERANGE`。翻驱动才看到原因：
+- `qcom-spmi-sdam.c` 从 PMK8350 读出的 `SDAM_SIZE = 4`，对应 `nvmem->size = 4 * 32 = 128`（`0x80`）；
+- 上游 `drivers/nvmem/core.c` 会在读写前检查 `offset > nvmem->size || bytes > nvmem->size - offset`；
+- 所以对 4 字节单元来说，偏移大于 `0x7c` 都会在 NVMEM 核心层被挡掉。
 
-对照原厂 DTBO 与真机 `spmi_sdam1`（`pmk8350_sdam_2 @ 0x7100`）全量转储：
+### 选 `0x74..0x77` 的依据
+
+核对原厂 DTBO 和本机 `spmi_sdam1`（`pmk8350_sdam_2 @ 0x7100`）转储：
 - `0x48`：`reboot_reason`（HLOS 可写）
 - `0x7c`：`cl_brake`（马达）
-- **`0x74..0x77`**：4 字节全零、原厂 DTBO 未使用、HLOS 可写，且满足 `0x74 + 4 = 0x78 <= 0x80`！
+- `0x74..0x77`：4 字节全零，原厂 DTBO 没占用，HLOS 可写，且 `0x74 + 4 = 0x78 <= 0x80`。
 
-在 `&pmk8350_sdam_2` 下声明 `rtc_offset: rtc-offset@74 { reg = <0x74 0x4>; };`，**无需改动任何一行上游 `rtc-pm8xxx.c`、`qcom-spmi-sdam.c` 或 `nvmem/core.c`** 即可直接工作。
+直接在设备树里挂上即可，不需要改任何一行 `rtc-pm8xxx.c`、`qcom-spmi-sdam.c` 或 `nvmem/core.c`：
 
-### `TB320FC` 跨冷重启 + 跨强重启实测铁证
+```dts
+&pmk8350_rtc {
+	nvmem-cells = <&rtc_offset>;
+	nvmem-cell-names = "offset";
+	status = "okay";
+};
 
-1. 校时自动向 `pmk8350_sdam_2@0x74` 写入偏移 `0x6aced8e9`（`1791940841 s`）后，执行 `rtcwake -m freeze -s 30` 可直接使用真实 2026 年硬件闹钟准时唤醒；
-2. 经历**常规冷重启与 10 秒长按电源键强制重启**后，`SDAM_2@0x74` 中的 `e9 d8 ce 6a` 依然完好保留（未被 XBL/ABL 清零），内核在挂载 rootfs 与联网前的 **`t=0.21s`** 直接还原真实时间：
+&pmk8350_sdam_2 {
+	rtc_offset: rtc-offset@74 {
+		reg = <0x74 0x4>;
+	};
+};
+```
+
+### 重启测试记录
+
+1. 校时写入偏移 `0x6aced8e9`（`1791940841 s`）后，`rtcwake -m freeze -s 30` 可以正常按时唤醒；
+2. 常规冷重启和长按电源键 10 秒强制重启后，`SDAM_2@0x74` 里的 4 字节偏移未被 XBL / ABL 清零，内核在挂载根文件系统和联网之前就从 `rtc0` 恢复了系统时间：
    ```text
    [    0.213146] rtc-pm8xxx c400000.spmi:pmic@0:rtc@6100: registered as rtc0
    [    0.213180] rtc-pm8xxx c400000.spmi:pmic@0:rtc@6100: setting system clock to 2026-12-24T15:37:51 UTC (1798126671)
    ```
-3. **双系统零冲突**：原厂安卓 / ColorOS 17 依然只读原始 `0x6148` 并叠加自身 `/data/vendor/time/ats_2` 偏移，双方互不干扰。
-
----
-
-*完整项目介绍、实机演示与开发进度见官网：[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)。*
+3. 在我的双系统测试里，Android 侧（原厂 ZUI 以及我自测的第三方安卓 ROM）仍然只读原始寄存器 `0x6148` 再叠自己的 `/data/vendor/time/ats_2` 偏移，两边互不干扰。

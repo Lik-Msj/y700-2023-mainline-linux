@@ -1,13 +1,13 @@
-# 联想拯救者 Y700 二代（`TB320FC`）短边 USB-C 数据通路与小鸡 G8 免搭电直连技术详解
+# Y700 二代（`TB320FC`）短边 USB-C 数据切换与小鸡 G8 断连排查记录
 
 [English](SHORT-EDGE-USB-AND-G8-FIX.md) | 简体中文
 
-本文完整记录我们在**联想拯救者 Y700 二代（2023 / `TB320FC` / `asphalt` / `SM8475`）**主线 Linux `7.3` + Ubuntu `26.04.1` 系统中完成的两项底层逆向与纯软件修复：
+这篇记录我在**联想拯救者 Y700 二代（2023 / `TB320FC` / `asphalt` / `SM8475`）**主线 Linux `7.3.11` 上排查短边 USB-C 遇到的两个问题：
 
-1. **打通主线 Linux 短边（`port1` / C2）USB 2.0 数据通路**：逆向联想原厂内核模块，挖出未写入设备树 DTS 的 **`TLMM GPIO 88`** 双口 USB 2.0 `D+/D-` 切换开关与 **`eusb2_repeater@4f`** C1/C2 双套调参，让短边口稳定支持 480 Mbps 高速外设与扩展坞。
-2. **纯软件根治小鸡 G8（GameSir G8）等带直通充电口手柄的短边闪灯死循环**：反汇编高通签名 ADSP 固件（`adsp.b14`）与实机 ULOG，查明连联想原厂安卓也长期依赖“插线搭电（Jump-Start）”绕过的南芯 **`SC2150`** `VCONN` 2.5 ms 闪断根因，并通过精准指纹触发的 **`TLMM GPIO 28/29`** 5V OTG 接管方案实现**裸夹秒连、免搭电直用**，且零影响普通扩展坞、快充、长边外设与深度休眠。
+1. **短边（`port1` / C2）原本只有 5V 供电、没有 USB 2.0 数据**：从原厂内核模块里翻出未写入 DTS 的 `TLMM GPIO 88` 双口 `D+/D-` 切换开关和 `eusb2_repeater@4f` 的 C1/C2 两组均衡参数，切通后短边普通扩展坞可正常以 480 Mbps 枚举。
+2. **短边直插小鸡 G8（GameSir G8）等带直通充电口的手柄一直闪灯断连**：通过 ADSP ULOG 抓包和反汇编 `adsp.b14`，定位到南芯 `SC2150` 固件的 `VCONN` 2.5 ms 时序问题（原厂安卓下同样存在，通常只能外接充电线搭电绕过），并在用户态通过条件触发拉高 `TLMM GPIO 28/29` 绕过。
 
-完整定制系统与真机录屏演示：**[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)** · 官网图文详解：**[codecodev.com/guides/y700-short-edge-usb-g8/](https://codecodev.com/guides/y700-short-edge-usb-g8/)**
+> **范围说明**：本仓库内核和 DTS 已经把 `f100000.pinctrl`（`GPIO 88 / 28 / 29`）和 `eusb2_repeater@4f` 暴露给用户态，但文中用于自动切换端口和自动救援 G8 的守护进程 `y700-usb-autorole` 属于单独维护的桌面层，**不在本仓库中**。如果你自己编译内核，可以按这里的引脚、寄存器和状态机自行实现或手动验证。
 
 ---
 
@@ -36,7 +36,7 @@ Y700 二代机身虽有两个 Type-C 接口，但骁龙 8+ Gen 1（`SM8475`）�
 
 ## 二、发现一：主线 Linux 短边原本“只供电不通数据”的原因
 
-在主线 Linux `7.3` 下，把普通 USB-C 扩展坞（仅挂 `Rd`、`vconn=no`）插进短边（`port1`）时，5.2V 供电稳如磐石（`GPIO 28=1, GPIO 29=1`），但 `a600000.usb`（`usb1-port1`）始终停留在 `not attached`。
+在主线 Linux 下，把普通 USB-C 扩展坞（仅挂 `Rd`、`vconn=no`）插进短边（`port1`）时，5.2V 供电稳如磐石（`GPIO 28=1, GPIO 29=1`），但 `a600000.usb`（`usb1-port1`）始终停留在 `not attached`。
 
 反编译联想原厂安卓 `vendor_ramdisk00` 中的 `ucsi_glink.ko` 与 `repeater-i2c-eusb2.ko` 后，定位到两处未出现在 DTS 中的隐藏逻辑：
 
@@ -96,19 +96,19 @@ Bus 001 Device 004: ID 2109:2817 VIA Labs, Inc. USB2.0 Hub  (480M High-Speed)
 
 ---
 
-## 四、纯软件根治方案：精准指纹触发的 `GPIO 28/29` C2 5V OTG 接管
+## 四、软件绕过思路：条件触发 `GPIO 28/29` 保持短边 5V OTG
 
-继续反汇编 `adsp.b14` 发现了绕过该缺陷的干净路径：
+继续反汇编 `adsp.b14` 发现了绕过该缺陷的路径：
 
-- 整个 `adsp.b14` 中，**`GPIO 28`（`c2 ocp`）与 `GPIO 29`（`c2 otg`）仅在 `HandleCommandSourceVbus`（`0x601123b4..0x60112520`）状态切换时被写入**，空闲期 ADSP 不会去轮询或覆写这两个引脚。
-- 反汇编 `typec_handle_ps_change`（`0x600c945c`，状态 `6 = AttachWait.SRC`）确认：只要 `VBUS_LEVEL = 2`（5.2V 在线）且 CC 线为 `Ra+Rd`，**`SC2150` 会安静停留在 `AttachWait.SRC`（持续在 CC2 上给出标准 `Rp` 声明）**，既不会进入状态 `7` 踩中有 bug 的 `VCONN` 路径，也不会拉低 `GPIO 28/29`，更不会误判为充电器。
-- 同时，短边 USB 2.0 `D+/D-` 经 `fsa4480_2`（`1-0042`）→ `TLMM GPIO 88` → `eusb2_repeater@4f` 直连 `a600000.usb`，完全不经过 `SC2150`。
+- 整个 `adsp.b14` 中，`GPIO 28`（`c2 ocp`）与 `GPIO 29`（`c2 otg`）仅在 `HandleCommandSourceVbus`（`0x601123b4..0x60112520`）状态切换时被写入，空闲期 ADSP 不会轮询覆写这两个引脚。
+- 反汇编 `typec_handle_ps_change`（`0x600c945c`，状态 `6 = AttachWait.SRC`）可以看到：只要 `VBUS_LEVEL = 2`（5.2V 在线）且 CC 线为 `Ra+Rd`，`SC2150` 会停留在 `AttachWait.SRC`（持续在 CC2 上给出 `Rp`），不会进入状态 `7` 踩中有 bug 的 `VCONN` 路径，也不会拉低 `GPIO 28/29` 或误判为充电器。
+- 同时，短边 USB 2.0 `D+/D-` 经 `fsa4480_2`（`1-0042`）→ `TLMM GPIO 88` → `eusb2_repeater@4f` 直连 `a600000.usb`，不经过 `SC2150`。
 
-### 自动检测逻辑与四重安全兜底
+### 检测条件与退出保护
 
-我们在定制版 `y700-usb-autorole` 守护进程中监听内核级 `typec` + `usb` 事件（`udevadm monitor --kernel`），采用零误伤的状态机：
+在我自己维护的 `y700-usb-autorole` 守护进程中，通过监听内核 `typec` + `usb` uevent 实现：
 
-1. **精准闪断指纹（零误伤其他设备）**：
+1. **触发条件**：
    - 仅当短边 `port1` 连续 **2 次**出现 `port1-partner` 的 `add → remove` 脉冲，单次时长落在 **`12–220 ms`**（实测 `38–48 ms`）、两次间隔 **`0.25–1.60 s`**（实测 `590–630 ms`），且接入时为 `power_role = [source]`、同时 `/sys/bus/usb/devices/1-1` 未枚举出设备时，才判定命中 `SC2150` `VCONN` 闪断缺陷。
    - 普通扩展坞（`vconn=no` 稳定在线）、充电器（`power_role = [sink]`）及长边外设均完全走原厂原生路径，绝不触发接管。
 2. **有序上电接管**：
@@ -134,16 +134,14 @@ Bus 001 Device 004: ID 2109:2817 VIA Labs, Inc. USB2.0 Hub  (480M High-Speed)
 
 ---
 
-## 五、关于安卓 Root 端（ZUI / ColorOS 17）的可移植性说明
+## 五、关于安卓 Root 端的可行性说明（未在安卓端实测）
 
-由于原厂安卓与主线 Linux 运行的是**同一份 `adsp.b14` 固件**，这套方案在已 Root 的安卓系统（Magisk / KernelSU / APatch）上同样具备完整可行性；核对原厂安卓设备树与内核模块后仅需处理一处软件限制：
+原厂安卓与主线 Linux 用的是同一份 `adsp.b14` 固件。从逆向原厂安卓设备树和内核模块来看，这套思路理论上也能搬到已 Root 的安卓环境，但下面属于基于逆向的推断，**尚未在安卓端实际编译验证**：
 
-- 原厂 **`dwc3-msm.ko`** 已暴露 `/sys/devices/platform/soc/a600000.ssusb/mode`（支持 root 写入 `host` / `none`）；
-- 原厂 **`ucsi_glink.ko`** 写 `GPIO 88`（`389`）未占用 `gpio_request`，用户态 `/dev/gpiochip*` 可直接控制；
-- **唯一软件门槛**：原厂安卓设备树声明了 `qcom,gpios-reserved = <0x1c 0x1d 0x1e 0x1f>`（GPIO 28–31），导致安卓的 `pinctrl-msm.ko` 拒绝用户态访问 `GPIO 28/29`——但我们在 Linux 上已实证**硬件 TrustZone 并未锁死这两个引脚**。只要在 `dtbo`/`vendor_boot` 中移除 `0x1c 0x1d`，或借助一个极小的 KSU/APatch 内核模块直接写 TLMM `0x0F11C004` / `0x0F11D004`，即可在安卓下复现完全一致的免搭电直连体验。
+- 原厂 `dwc3-msm.ko` 暴露了 `/sys/devices/platform/soc/a600000.ssusb/mode`（支持 root 写入 `host` / `none`）；
+- 原厂 `ucsi_glink.ko` 写 `GPIO 88`（`389`）未占用 `gpio_request`，用户态 `/dev/gpiochip*` 理论上可直接写；
+- **已知差异**：原厂安卓设备树声明了 `qcom,gpios-reserved = <0x1c 0x1d 0x1e 0x1f>`（GPIO 28–31），导致安卓的 `pinctrl-msm.ko` 拒绝用户态访问 `GPIO 28/29`（虽然 Linux 侧已证实硬件 TrustZone 并未锁死这两个引脚）。如果想在安卓侧复现，需要先在 `dtbo`/`vendor_boot` 去掉 `0x1c 0x1d`，或通过内核模块操作对应 TLMM 寄存器。
 
 ---
 
-## 了解完整定制系统
-
-上述短边 USB 2.0 自动切换与小鸡 G8 免搭电直连能力已内置于我们的 **Y700 主线 Ubuntu 26.04** 定制系统中，与 144 Hz 高刷切刷、0 mA PMIC 硬件旁路、4K60 / 8K30 硬解与原生 ARM64 Turnip PC 游戏栈开箱即用。欢迎前往 **[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)** 查看 6 支实机演示视频与最新开发进度。
+该自动切换与救援服务随我单独维护的完整桌面环境使用，更多实机记录见 [rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)。

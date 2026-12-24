@@ -1,13 +1,13 @@
-# Lenovo Legion Y700 (2023 / `TB320FC`) Short-Edge USB-C Data & GameSir G8 Jump-Start-Free Fix
+# Short-Edge USB-C Data Mux & GameSir G8 Disconnect Notes (`TB320FC`)
 
 English | [简体中文](SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md)
 
-This document details two hardware-level reverse-engineering findings and the pure-software fix implemented for the **Lenovo Legion Y700 2nd Gen (2023)** (`TB320FC` / `asphalt` / `SM8475`) in our mainline Linux `7.3` + Ubuntu `26.04.1` system:
+This note documents two short-edge USB-C hardware issues investigated on my **Lenovo Legion Y700 2nd Gen (2023)** (`TB320FC` / `asphalt` / `SM8475`) running mainline Linux `7.3.11`:
 
-1. **Short-Edge (`port1` / C2) USB 2.0 Data Enablement**: Uncovering Lenovo's undocumented **`TLMM GPIO 88`** USB 2.0 `D+/D-` mux switch and dual **`eusb2_repeater@4f`** tuning profiles (`C1` vs `C2`), bringing full 480 Mbps High-Speed USB 2.0 host/device support to the short-edge Type-C port on mainline Linux.
-2. **Jump-Start-Free Fix for GameSir G8 Galileo & Pass-Through Controllers on the Short Edge**: Diagnosing the exact root cause inside Lenovo's RSA-signed ADSP firmware (`adsp.b14`) and Southchip **`SC2150`** TCPC that makes pass-through controllers (`CC1=Ra, CC2=Rd`) blink endlessly on the short edge—even on stock Android—and resolving it purely in software via fingerprint-triggered **`TLMM GPIO 28/29`** OTG rescue without affecting docks, chargers, long-edge peripherals, or deep sleep.
+1. **Short-edge (`port1` / C2) had 5V power but no USB 2.0 data**: disassembling Lenovo's stock modules uncovered an undocumented `TLMM GPIO 88` USB 2.0 `D+/D-` mux switch and separate `C1`/`C2` `eusb2_repeater@4f` tuning profiles. Toggling `GPIO 88` brings 480 Mbps High-Speed USB 2.0 docks to life on the short edge.
+2. **Pass-through controllers (GameSir G8 Galileo) looped on blinking LEDs on the short edge**: pulling live ADSP ULOG traces and disassembling `adsp.b14` isolated a 2.5 ms `VCONN` sequencing bug in Lenovo's Southchip `SC2150` TCPC firmware (which affects stock Android as well), worked around in userspace by conditionally holding `TLMM GPIO 28/29`.
 
-Full project overview & live demos: **[codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/)** · Web guide: **[codecodev.com/en/guides/y700-short-edge-usb-g8/](https://codecodev.com/en/guides/y700-short-edge-usb-g8/)**
+> **Scope note**: This kernel tree exposes `f100000.pinctrl` (`GPIO 88 / 28 / 29`) and `eusb2_repeater@4f` to userspace, while the automatic switching and G8 rescue daemon (`y700-usb-autorole`) is maintained separately outside this repository. You can use the GPIO map, register values, and state machine below to test manually or write your own handler.
 
 ---
 
@@ -36,7 +36,7 @@ Although the Legion Y700 (2023) has two physical USB-C ports, Snapdragon 8+ Gen 
 
 ## 2. Discovery #1: Why Short-Edge USB 2.0 Data Was Dead on Mainline Linux
 
-On mainline Linux `7.3`, plugging an ordinary USB-C dock (`Rd`-only, `vconn=no`) into the short-edge port (`port1`) powered the dock stably (`GPIO 28=1, GPIO 29=1`, 5.2V VBUS), yet `a600000.usb` (`usb1-port1`) remained permanently `not attached`.
+On mainline Linux, plugging an ordinary USB-C dock (`Rd`-only, `vconn=no`) into the short-edge port (`port1`) powered the dock stably (`GPIO 28=1, GPIO 29=1`, 5.2V VBUS), yet `a600000.usb` (`usb1-port1`) remained permanently `not attached`.
 
 Disassembling Lenovo's stock Android modules (`ucsi_glink.ko` and `repeater-i2c-eusb2.ko` from `vendor_ramdisk00`) revealed two undocumented vendor behaviors omitted from the device tree:
 
@@ -134,16 +134,14 @@ Our customized `y700-usb-autorole` daemon monitors kernel `typec` + `usb` uevent
 
 ---
 
-## 5. Portability Note for Rooted Android (`ZUI` / `ColorOS 17`)
+## 5. Notes on Rooted Android Portability (Untested on Android)
 
-Because stock Android runs the exact same signed `adsp.b14` firmware, this same mechanism is portable to rooted Android on `TB320FC` (Magisk / KernelSU / APatch) with one extra software detail confirmed in stock Android's device tree and modules:
+Stock Android runs the same signed `adsp.b14` firmware. Inspecting stock Android's DTS and kernel modules suggests the same mechanism is likely portable to rooted Android, though this has **not** been compiled or tested on Android yet:
 
-- **`dwc3-msm.ko`** exposes `/sys/devices/platform/soc/a600000.ssusb/mode` (`host` / `none`) directly to root.
-- **`ucsi_glink.ko`** writes `GPIO 88` (`389`) via `gpiod_set_raw_value` without requesting exclusive ownership.
-- **One software gate to clear**: Stock Android DTS lists `qcom,gpios-reserved = <0x1c 0x1d 0x1e 0x1f>` (`GPIO 28–31`), causing `pinctrl-msm.ko` to block `/dev/gpiochip*` access to `GPIO 28/29` even though hardware TrustZone does **not** lock them (as proven on mainline Linux). Clearing `0x1c 0x1d` in `dtbo`/`vendor_boot`—or writing TLMM `0x0F11C004` / `0x0F11D004` via a tiny KSU/APatch KPM/LKM—unlocks the exact same jump-start-free behavior under Android.
+- `dwc3-msm.ko` exposes `/sys/devices/platform/soc/a600000.ssusb/mode` (`host` / `none`).
+- `ucsi_glink.ko` writes `GPIO 88` (`389`) via `gpiod_set_raw_value` without requesting exclusive ownership.
+- **Known difference**: Stock Android DTS lists `qcom,gpios-reserved = <0x1c 0x1d 0x1e 0x1f>` (`GPIO 28–31`), so Android's `pinctrl-msm.ko` blocks `/dev/gpiochip*` access to `GPIO 28/29` even though hardware TrustZone does not lock them (proven on mainline Linux). Porting to Android would require removing `0x1c 0x1d` from `dtbo`/`vendor_boot` or writing the TLMM registers from a kernel module.
 
 ---
 
-## Explore the Full Customized Build
-
-This short-edge USB 2.0 mux + GameSir G8 jump-start-free auto-rescue comes built into our customized **Y700 Ubuntu 26.04** desktop image alongside 144 Hz switching, 0 mA PMIC bypass, 100 Mbps 4K60 / 8K30 VA-API decode, and native ARM64 Turnip PC gaming. Visit **[codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/)** for all 6 on-device demos and development updates.
+The automatic switching and rescue daemon runs as part of my separate desktop setup; demos and notes are at [codecodev.com/en/y700-ubuntu/](https://codecodev.com/en/y700-ubuntu/).

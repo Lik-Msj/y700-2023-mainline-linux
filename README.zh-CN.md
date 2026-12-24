@@ -1,169 +1,94 @@
-# 联想拯救者 Y700 二代（`TB320FC`）主线 Linux 7.3.11 内核与设备树
+# 联想拯救者 Y700 二代（TB320FC）主线 Linux
 
 [English](README.md) | 简体中文
 
 [![Kernel](https://img.shields.io/badge/Linux-7.3.11-blue.svg)](https://kernel.org/)
 [![SoC](https://img.shields.io/badge/SoC-SM8475%20%2F%20asphalt-6e56cf.svg)](arch/arm64/boot/dts/qcom/sm8475-lenovo-asphalt.dts)
-[![Hardware Checks](https://img.shields.io/badge/实机自检-25%2F25%20全部通过-2ea043.svg)](docs/HARDWARE-STATUS.md)
 [![License](https://img.shields.io/badge/License-GPL--2.0-orange.svg)](LICENSE)
 
-本仓库包含**联想拯救者 Y700 二代（2023 款）**（`TB320FC` / 代号 `asphalt` / 骁龙 8+ Gen 1 `SM8475`）基于官方主线 **Linux `7.3.11`** 的完整设备树（DTS）、10 组按子系统拆分的内核补丁（含自研 `2 MiB no-map` 静态 Secure ARP VPU20 硬件编码、PMK8350 `sdam_2@0x74` 硬件可写 RTC、`30/60/120/144 Hz` 显示模式、Adreno 730 `900 MHz` + UBWC/GMU 修复与 UFS `850 MHz` Turbo）、已验证内核配置、6 组上游用户态配套补丁及可复现交叉编译脚本。
+这是我在联想拯救者 Y700 二代（2023 款，型号 `TB320FC`，代号 `asphalt`，骁龙 8+ Gen 1 / SM8475）上跑主线 Linux 用的内核补丁、设备树和配置，基于 kernel.org 的 Linux 7.3.11。
 
-由 [codecodev.com](https://rom.codecodev.com/y700-ubuntu/) 独立维护。
+**用这个仓库自己编译，可以正常开机进入 Ubuntu 桌面。**
+
+我自己的这台平板日常跑 ARM64 Ubuntu 26.04.1 LTS（GNOME 50 Wayland）。这个仓库是其中内核和底层驱动这一层，外加 6 个需要改上游源码才能正常工作的用户态补丁。
+
+需要自己准备原机固件、根文件系统和启动镜像。如果你是看了官网演示找过来的，画面里的硬件控制中心、GNOME 快捷磁贴、输入法集成和后台守护进程是我另外维护的桌面层，不在这个仓库里。
 
 <p align="center">
-  <img src="assets/zh/hero-desktop.jpg" alt="联想拯救者 Y700 二代运行主线 Linux 7.3.11 与 Ubuntu 26.04.1 LTS" width="960">
+  <img src="assets/zh/hero-desktop.jpg" alt="Y700 二代运行 Ubuntu 26.04.1（完整桌面环境）" width="960">
+  <br>
+  <sub>我平时在用的完整 Ubuntu 桌面，包含本仓库之外的顶栏磁贴与桌面工具，见下文说明。</sub>
 </p>
 
----
+## 仓库里有什么
 
-## 重要说明：关于本开源仓库的边界
+| 内容 | 路径 |
+|---|---|
+| 基于官方 Linux 7.3.11 的 10 组内核补丁 | [patches/kernel/](patches/kernel/)（顺序见 [series](patches/kernel/series)） |
+| Y700 二代完整设备树参考 | [sm8475-lenovo-asphalt.dts](arch/arm64/boot/dts/qcom/sm8475-lenovo-asphalt.dts) |
+| 实机在用的内核配置 | [configs/y700-asphalt.defconfig](configs/y700-asphalt.defconfig)（增量参考见 `y700-asphalt.fragment`） |
+| 6 个上游用户态补丁（对应 5 个项目） | [patches/userspace/](patches/userspace/) |
+| 下载源码、打补丁和交叉编译脚本 | [scripts/](scripts/) |
+| 安装步骤、排查记录和调优笔记 | [docs/](docs/) |
 
-> [!IMPORTANT]
-> **仅编译本仓库公开的开源内核，并不能直接达到我们演示的完整桌面体验与整机效果。**
->
-> **受限于原厂固件版权、二次分发合规与安全性边界，我们在 GitHub 上只能发布干净的开源主线内核补丁、设备树与部分上游修复，其余整机系统集成、专属用户态服务与相关配套内容无法在开源仓库中直接发布。**
->
-> 如果你想进一步了解我们在 Y700 Linux 专属定制版上完成的全部工作、实机演示视频、架构文档与开发进度，请前往官网 **[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)** 查看。
+内核源码由构建脚本直接从 kernel.org 拉取并校验 SHA-256，不需要另找厂商内核。构建时用的是补丁打进内核树里的 DTS，根目录下的独立 `.dts` 文件用于直接查阅，修改它不会自动同步到已解压的内核源码树。
 
----
+`patches/userspace/` 里的 6 个补丁分别对应 PipeWire、`iio-sensor-proxy`（2 个）、AudioReach DP 音频拓扑、libcamera 0.7.0 和 `qcom-va-driver`（`libva-v4l2`），需要自己拉对应上游源码编译，内核构建脚本不会处理它们。
 
-## 超越原厂安卓：我们为 Y700 Linux 专属版本打造的独家能力与实测效果
+## 自己编译能用到哪些功能
 
-我们不是只做了一个“能进桌面”的主线 Linux 移植，而是针对 Y700 二代硬件与日常使用场景，开发了大量**连原厂安卓（ZUI）都没有的独家功能**。以下内容**全部已在物理 `TB320FC` 真机实测验证**：
+按 [手工安装与启动指南](docs/MANUAL-INSTALL.zh-CN.md) 编好内核、从自己平板提取固件、打包启动镜像之后，可以正常亮屏进入 Ubuntu Wayland，底层硬件基本都能通。
 
-### 连原厂安卓都没有的功能
+下表只写本仓库内核和上游补丁能覆盖的部分（在 Linux 7.3.11 + Ubuntu 26.04.1 + Mesa 26.2.4 上实测）。完整驱动状态与跑分数据分别见 [docs/HARDWARE-STATUS.md](docs/HARDWARE-STATUS.md) 和 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
-| 功能 | 原厂安卓（ZUI） | 我们的 Y700 Linux 专属版本（真机实测） |
+| 硬件 | 状态 | 说明 |
 |---|---|---|
-| **短边 USB-C 直插背夹手柄（小鸡 G8 / X2 Pro）** | 受短边 `SC2150` 芯片 `VCONN` 固件缺陷影响，冷插直通充电手柄 2.5 ms 即反复闪灯断连，必须外接充电宝“搭电” | **纯软件根治（`TLMM GPIO 88` 数据开关 + `GPIO 28/29` 指纹触发安全接管）**：小鸡 G8、X2 Pro 直接裸夹短边 2 秒常亮工作，同时可并发长边 `0 mA` 旁路供电（[逆向长文](docs/SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md)） |
-| **精细化硬件旁路供电与防休眠** | 仅提供基础旁路开关 | **PMIC 底层 `inhibit-charge`（`0 mA` 电池零电流）** + 自定义 **`60% / 80% / 100%`** 护电上限 + 高于上限主动 **`force-discharge`** 回落 + **一键游戏模式**（野兽 + 144 Hz + 旁路 + 鲜艳，退出自动还原）+ **一键防休眠** |
-| **原厂未开放的 `30 Hz` 超低刷 + 四档自由切刷** | 仅 60 / 120 / 144 Hz | 内核补齐 **`30 / 60 / 120 / 144 Hz`** 全四档，可在快捷磁贴与硬件控制中心一键切换（阅读长续航直降 30 Hz） |
-| **DPU 3×3 硬件色彩矩阵、双扬声器翻转镜像与线性马达自校准** | 常规软件预设 | 高通 **MSM DPU 3×3 硬件矩阵调色**（144 Hz 零额外功耗）+ **横屏 180° 翻转自动交换左右声道** + 双 X 轴 `AW86927` **硬件 BEMF F0 谐振自校准与左右体感平衡** |
-| **完整桌面生产力 + 本地 PC 游戏 + 2.5K 144 Hz 触控副屏** | 移动端沙盒环境 | 原生 **Ubuntu 26.04.1 LTS ARM64**（原生 VS Code / Docker / 完整工具链）、**本地 Steam + Proton + FEX-Emu Turnip Vulkan Thunking**（《只狼》实机 `35–42 FPS`）与开箱即用的 **2.5K 144 Hz 触控便携副屏**（`y700-monitor`） |
-| **全面开放的底层硬件算力与传感器通路** | 封闭在厂商私有 HAL 内 | **自研 VPU20 H.264/HEVC 硬件编码**（1080p 最高 `246.9 FPS` / 4K HEVC `79.1 FPS`）、**PMK8350 硬件可写 RTC**（冷启 `0.21s` 还原真实时间）、**UFS `850 MHz` / GPU `900 MHz`**、**SLPI 六轴陀螺仪 DSU 体感（`50.3 Hz`，空闲 5 秒自动停流零功耗）**与 **Hexagon 790 CDSP 底层通道（`8 MiB VTCM`）** |
+| 屏幕与触控 | ✅ | 2560×1600，支持 30 / 60 / 120 / 144 Hz（GNOME 显示设置可直接切），触控同步；支持 CABC / HBM 与 DPU 3×3 色彩矩阵（DRM CTM） |
+| 主动式手写笔 | 🟡 | NT36523N SPI 驱动已写入补丁 0003（压感、倾角、悬停、侧键），我手上还没拿到实体笔，未做真笔验证 |
+| GPU | ✅ | Adreno 730，最高 900 MHz。补丁 0009 修了 UBWC 配置、GMU HFI 中断竞态与故障死锁；配合 Mesa 26.2.4 已不再需要全局 `TU_DEBUG=flushall` |
+| 存储 | ✅ | UFS 3.1，支持 850 MHz OPP（顺序冷读约 1.4–1.6 GB/s），已测 `s2idle` 唤醒后的读写一致性 |
+| 视频解码 | ✅ | Iris VA-API，100 Mbps 4K60 HEVC 不丢帧；浏览器播 8K30 需要用户态补丁 0006。SM8475 没有 AV1 硬件编解码 |
+| 视频编码 | ✅ | Iris VPU20 H.264 / HEVC，用一块 2 MiB `no-map` 保留内存做 Secure ARP 缓冲（`iris_secure_arp.c`），1080p HEVC 约 242 FPS（宽度需 128 对齐），见 [VPU20 与 RTC 文档](docs/VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md) |
+| RTC | ✅ | PMK8350 原始 RTC 在 Linux 下只读，改用 `pmk8350_sdam_2@0x74` 保存 4 字节偏移，断网冷重启和长按强重启都能保留时间 |
+| 休眠与唤醒 | ✅ | `s2idle` 可进 AOP 深睡（纯电池驻留约 80%，待机约 1.3%/h），支持 USB 插电唤醒和 `rtcwake` |
+| 充电与旁路 | ✅ | 短边 PD/PPS 快充；PMIC 旁路供电（`inhibit-charge` / `force-discharge`）通过 `power_supply` sysfs 暴露 |
+| 双 USB-C 与扩展 | ✅ | 长边 USB 3（10 Gbps）+ DP 外接屏；短边 USB 2.0 需切 `TLMM GPIO 88`；MicroSD 卡槽可用 |
+| 音频与马达 | ✅ | 双 CS35L45A 扬声器（需提取本机 `persist` 校准）、WCD938x 麦克风、双 AW86927 线性马达（含 F0 校准）；DP 音频需用户态补丁 0004 和 UCM2 |
+| 摄像头 | ✅ | 13MP / 8MP / 2MP 三摄均能出 30 fps，支持 VCM 对焦和闪光灯；正常色彩与四向旋转需用户态补丁 0001 和 0005 |
+| 无线与传感器 | ✅ | Wi-Fi 6E（ath11k）、蓝牙 5.3、SLPI 传感器、霍尔开关与 CDSP FastRPC 接口；平滑自动旋转需用户态补丁 0002 / 0003 |
 
-### 本仓库开源底座 vs. 整机系统工程范围
+自己从源码组装时，有四件事绕不开：
 
-| 层级 | 本 GitHub 仓库（合规开源底座） | 完整 Y700 Linux 整机工程（[codecodev.com](https://rom.codecodev.com/y700-ubuntu/)） |
-|---|---|---|
-| **内核与硬件驱动** | 官方主线 Linux `7.3.11` + 10 组子系统补丁（自研 `iris_secure_arp.c`、PMK8350 `sdam_2@0x74` RTC、30–144 Hz、Adreno 730 `900 MHz` + UBWC/GMU 修复、UFS `850 MHz` Turbo、USB 插电唤醒）、完整 DTS 与构建脚本 | 基于同一套开源内核，完整汇总硬件适配矩阵、实机对比基准与架构文档 |
-| **硬件协同与桌面交互** | 底层 sysfs / DPU / PMIC / DSP 接口、[短边 USB-C 与小鸡 G8 详解](docs/SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md)、[VPU20 硬编与硬件 RTC 详解](docs/VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md) 与 [底层调优笔记](docs/TUNING-NOTES.zh-CN.md) | 原生 GTK4 硬件控制中心（`y700-control`）、GNOME 50 快捷磁贴（`30/60/120/144 Hz`、`0 mA` 旁路、DPU 调色、声学调音、一键防休眠）、翻转声道自动镜像、立体声马达反馈、短边 G8 自动救援、无 `TU_DEBUG=flushall` 满血 Turnip 桌面 |
-| **影音、传感器与输入** | `patches/userspace/`（6 组上游补丁，含浏览器 8K30 VA-API 快路径） | 原生三摄触控相机（`y700-camera`，已接入 VPU20 硬编并显示 `● HW`）、SLPI 六轴陀螺仪 DSU 守护进程（`50.3 Hz`）、磨砂软键盘（含 `?123` 符号）与零转译原生 ARM64 微信输入法 |
-| **游戏与双系统引导** | [手工组装 DIY 指南](docs/MANUAL-INSTALL.zh-CN.md) | 预调优 ARM64 Steam + FEX-Emu Turnip Thunking + 定制放大字号 10 Hz SteamOS 浮窗、`CodeBoot` 多系统启动器与免费纯浏览器 [WebUSB 刷前体检](https://tool.codecodev.com/adb/#preflight) |
+1. **提取本机固件**：高通、联想等厂商的闭源固件不能放在这个仓库里，需要从自己平板的 `vendor` / `modem` / `persist` 分区提取（路径对照见安装指南第 2 步）。
+2. **编译用户态补丁**：不打 `patches/userspace/` 也能正常开机，但上面标明依赖它们的几项（DP 音频、自动旋转、摄像头调色、浏览器 8K30）会受影响。
+3. **按 Header v4 打三份启动镜像**：TB320FC 的 ABL 从 `vendor_boot` 读 DTB 和内核命令行，原厂 `dtbo` 还带 Gunyah HypOverlay。只把 DTB 拼在内核后面刷单个 `boot.img` 会卡在开机 Logo，B 槽需要配套刷 `boot_b.img`、`vendor_boot_b.img` 和 4 KiB 全零 `dtbo_b.img`。
+4. **短边 USB-C 和小鸡 G8**：两个 C 口共用一条 USB 2.0 数据通路（由 `TLMM GPIO 88` 切换）。我一开始以为切通数据线小鸡 G8 就能用了，实际测下来普通扩展坞已经能认，G8 还是反复闪灯断连，顺着抓 ADSP 日志才翻出南芯 `SC2150` 的 VCONN 时序问题。排查过程、引脚和日志都在 [短边 USB-C 与小鸡 G8 逆向记录](docs/SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md) 里，但日常负责自动切换和救援的是用户态服务 `y700-usb-autorole`，没有包含在本仓库中。
 
-### 真机实录画面（点击前往官网查看完整演示与开发进度）
+## 本仓库不包含的部分
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
-        <img src="assets/demos/sekiro.jpg" alt="Y700 二代 Ubuntu 运行《只狼》35-42 FPS 实机与 SteamOS 浮窗">
-      </a><br>
-      <sub><b>《只狼》35–42 FPS 实机游玩 · 定制 SteamOS 浮窗</b><br>ARM64 Mesa Turnip Vulkan Thunking + 10 Hz 放大字号 HUD</sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
-        <img src="assets/demos/4k60-hevc.jpg" alt="Y700 二代 100 Mbps 4K 60fps HEVC 高通 Iris VA-API 硬解">
-      </a><br>
-      <sub><b>4K 60fps 100 Mbps HEVC 零丢帧硬解</b><br>Jellyfin 100 Mbps（峰值 114 Mbps）· <code>HW: vaapi</code> · 144 Hz</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
-        <img src="assets/zh/control-center.jpg" alt="30/60/120/144Hz 刷新率、性能调度与 PMIC 硬件旁路控制中心">
-      </a><br>
-      <sub><b>GNOME 50 快捷磁贴与原生 GTK4 硬件控制中心</b><br>30–144 Hz 切刷、0 mA PMIC 硬件旁路、DPU 色彩与声学调音</sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
-        <img src="assets/demos/vscode-144hz.jpg" alt="VS Code 主线设备树开发与 144Hz 桌面工作站">
-      </a><br>
-      <sub><b>ARM64 VS Code 本机开发工作站</b><br>直接在平板 144 Hz 下编辑 <code>sm8475-lenovo-asphalt.dts</code></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
-        <img src="assets/demos/3d-deep-sleep.jpg" alt="Adreno 730 3D 渲染与 SM8475 深度休眠 AOP 遥测">
-      </a><br>
-      <sub><b>Adreno 730 900 MHz 加速与深度休眠遥测</b><br>实测 <code>s2idle</code> 深度驻留 <code>AOSD/CXSD ~80–82%</code>、待机约 <code>1.3%/h</code></sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="https://rom.codecodev.com/y700-ubuntu/#showcase">
-        <img src="assets/zh/steam-gaming.jpg" alt="Y700 二代运行 Steam 大屏模式">
-      </a><br>
-      <sub><b>Steam 大屏模式与完整项目进展</b><br><a href="https://rom.codecodev.com/y700-ubuntu/#showcase">前往 codecodev.com 查看完整演示与更新日志 →</a></sub>
-    </td>
-  </tr>
-</table>
+内核只管把硬件和接口跑通；为了让平板日常真的顺手，我另外在 Ubuntu 桌面层写了一套配套工具和后台服务，这些没有放在这个仓库里：
 
----
+- 图形硬件控制中心 `y700-control`、命令行工具 `y700ctl`，以及 GNOME 50 快捷磁贴与状态栏布局
+- 后台守护进程：`y700-smartd`（性能与游戏联动）、`y700-charge-daemon`（充电上限与旁路守护）、`y700-hapticd`（输入法/系统震动）、`y700-audio-cal`（跨休眠重注扬声器校准）、`y700-hall-lid`（霍尔皮套）、`y700-usb-autorole`（短边 USB 切换与 G8 救援）、`y700-gyro-bridge`（SLPI 六轴陀螺仪 DSU 服务）
+- 原生 ARM64 微信输入法集成与毛玻璃软键盘
+- `y700-camera` 触控相机、`y700-screenrec` 录屏工具、`y700-monitor` 触控副屏
+- Steam / FEX-Emu / Proton / Turnip 游戏环境配置与放大字号 SteamOS HUD
+- `CodeBoot` 多系统启动器与可视化刷机工具
 
-## 硬件适配概况（Linux `7.3.11` 真机实测）
+没有一起放进这个仓库，一方面是因为完整系统镜像和出厂校准涉及厂商闭源固件版权与设备安全，无法直接二次分发；另一方面桌面交互与工具层本身也是单独维护的。内核补丁、设备树和必要的上游用户态修复会持续在这里更新。
 
-全部数据均采集自物理 `TB320FC` 真机（**Linux `7.3.11`** + Ubuntu 26.04.1 LTS ARM64 GNOME 50.1 Wayland + Mesa 26.2.4 Turnip）。完整明细与实测基准见 [docs/HARDWARE-STATUS.md](docs/HARDWARE-STATUS.md) 与 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+想看这套完整桌面跑起来是什么效果，或者看开发记录和演示视频，可以去 [rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)。
 
-| 子系统 | 状态 | 实机验证结果 |
-|---|---|---|
-| 显示屏与触控 | ✅ | 2560×1600 支持 **`30 / 60 / 120 / 144 Hz`** 实时切换并同步 TDDI 触控、硬件 CABC/HBM、DPU 3×3 硬件色彩矩阵 |
-| 硬件视频编码（VPU20） | ✅ | **自研洁净版 `2 MiB no-map` 静态 Secure ARP（`iris_secure_arp.c`）**并保留 `&iris` `dma-coherent`：1080p H.264 **`149 FPS`**、1080p HEVC **`242 FPS`**、4K HEVC **`79.1 FPS`**、VA-API HEVC **`246.9 FPS`**、10/10 次会话复用与 `s2idle` 唤醒后零错（[技术详解](docs/VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md)） |
-| 硬件视频解码（Iris） | ✅ | 100 Mbps 4K60 HEVC `0` 丢帧（无头 `107 fps`）；配合 `patches/userspace/0006`，Brave 144 Hz 弹幕下 **8K30 8-bit/10-bit HEVC 锁满 `30.0 FPS` 零丢帧**（*芯片物理无 AV1 硬编硬解*） |
-| 硬件可写 RTC 时钟 | ✅ | **PMK8350 `sdam_2@0x74` `rtc_offset`**：实测跨冷重启与 10 秒强重启保真，内核 `t=0.21s` 直接还原真实 2026 年时间并支持 `rtcwake` 闹钟（[技术详解](docs/VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md)） |
-| GPU（Adreno 730） | ✅ | Mesa 26.2.4 Turnip Vulkan 1.4 / GLES 3.2 解锁 **`900 MHz`（`TURBO_L1`）**，已摘除全局 `TU_DEBUG=flushall` 且肉眼确认无 GTK4 文字残影（同机离屏 GLES 综合 `+31.8%`、几何上传 `2.5×`、Turnip Vulkan `[build]` `+16.5%`），含 UBWC 与 GMU HFI/死锁修复 |
-| UFS 3.1 存储与总线 | ✅ | **`850 MHz` Turbo OPP**（同机冷读 **`1,407–1,619 MB/s`**、直写 **`474–798 MB/s`**，`s2idle` 唤醒后 SHA-256 校验零错）+ 双路 `qcom-bwmon` 动态调频 |
-| 深度休眠（`s2idle`）与唤醒 | ✅ | `< 7 ms` 亮灭屏；纯电池深睡 `AOSD/CXSD/DDR ~80–82%`、`CDSP 100%`、`SLPI 99.9%`；含 `wl2864c`/`fsa4480` 休眠 PM 与 **USB 插电唤醒（`qcom_battmgr`）** |
-| 双扬声器、DP 音频与马达 | ✅ | 双 CS35L45A 持久化 `persist` 出厂校准、WCD938x 麦克风（`1033×` SNR）、USB-C DP 硬件音频；双 AW86927 8V SRAM、BEMF F0 自校准与 24 kHz 立体声 RTP |
-| 三摄像头、对焦与闪光灯 | ✅ | 13MP / 8MP / 2MP 全 30 fps（`libcamera` GPU SoftISP 调色）、`0.21–0.26 s` 热切镜、GT9768 VCM 对焦、V4L2 闪光灯、`y700-camera` `● HW` VPU20 硬编录像 |
-| 供电与双 USB-C | ✅ | 短边 PD PPS 净充 `+24.1 W`、`0 mA` PMIC 硬件旁路、**短边 480M USB 2.0（`GPIO 88`）+ 小鸡 G8 免搭电直连**（[技术详解](docs/SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md)）；长边 10 Gbps 扩展坞 + DP 外接屏 |
-| 无线、SLPI 陀螺仪与 CDSP | ✅ | Wi-Fi 6E `869 Mbps`、蓝牙 5.3、5 项 SLPI 传感器 + **`50.3 Hz` 六轴陀螺仪 DSU 体感服务**（空闲 5 秒自动停流零功耗）、**Hexagon 790 CDSP 底层通道**（`8 MiB VTCM` + `fastrpc_shell_3` User PD 实测回调）、霍尔翻盖、8 路板级热区与 TRNG |
-| 主动式手写笔（`NT36523N`） | 🟡 | 驱动已编写（`0x7b 0x01`、4096 级压感、±60° 倾角、悬停、双侧键），待实体笔实测标定 |
+## 编译内核
 
----
+在 x86_64 或 ARM64 Linux 主机上都可以编译。以 Debian / Ubuntu 为例：
 
-## 仓库目录结构
-
-```text
-├── arch/arm64/boot/dts/qcom/
-│   └── sm8475-lenovo-asphalt.dts   # 最终 Linux 7.3.11 设备树源码
-├── assets/
-│   ├── zh/ & en/                   # 中英文真机套壳展示图
-│   └── demos/                      # 真机实录演示缩略图
-├── configs/
-│   ├── y700-asphalt.defconfig      # 真机实测验证的 Linux 7.3.11 defconfig
-│   └── y700-asphalt.fragment       # 参考内核特性配置增量
-├── patches/
-│   ├── kernel/                     # 基于官方主线 Linux 7.3.11 的 10 组子系统补丁与 series
-│   └── userspace/                  # 6 组上游用户态补丁（PipeWire / iio-sensor-proxy / AudioReach / libcamera / libva-v4l2）
-├── scripts/
-│   ├── apply-patches.sh            # 校验并按序合入全部内核补丁
-│   └── build-kernel.sh             # 基于官方 Linux 7.3.11 的可复现 ARM64 交叉编译脚本
-├── docs/
-│   ├── HARDWARE-STATUS.md                  # 完整硬件状态与已知硅片边界
-│   ├── BENCHMARKS.md                       # 实测基准与升级前后对比数据
-│   ├── VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md # 自研 VPU20 硬件编码与 PMK8350 硬件可写 RTC 详解（中文）
-│   ├── VPU20-HW-ENCODE-AND-SDAM-RTC.md     # Clean-room VPU20 HW Encode & PMK8350 SDAM RTC (EN)
-│   ├── SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md  # 短边 GPIO 88 数据开关与小鸡 G8 免搭电根治详解（中文）
-│   ├── SHORT-EDGE-USB-AND-G8-FIX.md        # Short-edge GPIO 88 mux & SC2150/GameSir G8 fix (EN)
-│   ├── TUNING-NOTES.zh-CN.md / .md         # 桌面、影音与游戏底层调优笔记
-│   └── MANUAL-INSTALL.zh-CN.md / .md       # 从源码手工搭建与启动指南
-├── LICENSE                         # Linux 内核 GPL-2.0 协议
-└── LICENSING.zh-CN.md / .md        # 开源许可与分发边界说明
+```bash
+sudo apt install build-essential git curl xz-utils bc bison flex \
+  libssl-dev libelf-dev gcc-aarch64-linux-gnu
 ```
 
----
-
-## 从源码编译内核
-
-### 环境要求
-
-- Linux（x86_64 或 ARM64）构建机，已安装 `curl`、`tar`、`xz`、`git`、`make`、`bc`、`bison`、`flex`、`libssl-dev`、`libelf-dev`、`gcc-aarch64-linux-gnu`
-- 已解锁 Bootloader 的联想拯救者 Y700 二代（`TB320FC`，`fastboot getvar unlocked` 返回 `yes`）
-
-### 1. 编译内核镜像、DTB 与模块
-
-`scripts/build-kernel.sh` 会自动下载官方 `kernel.org` **Linux `7.3.11`** 源码包并校验 SHA-256，合入 `patches/kernel/series`，应用 `configs/y700-asphalt.defconfig`，并将产物输出至 `./out/`：
+拉取仓库并运行编译脚本：
 
 ```bash
 git clone https://github.com/Lik-Msj/y700-2023-mainline-linux.git
@@ -171,30 +96,76 @@ cd y700-2023-mainline-linux
 ./scripts/build-kernel.sh
 ```
 
-编译产物：
+脚本会从 kernel.org 下载 Linux 7.3.11 并校验 SHA-256，按 `patches/kernel/series` 打补丁，套用 `configs/y700-asphalt.defconfig` 编译，产物输出在 `out/`：
 
-- `out/Image`：未压缩 ARM64 Linux `7.3.11` 内核镜像
-- `out/sm8475-lenovo-asphalt.dtb`：设备树二进制
-- `out/modules/lib/modules/<kernelrelease>/`：已裁剪内核模块
-- `out/SHA256SUMS.txt`：产物校验文件
+```text
+out/
+├── Image
+├── sm8475-lenovo-asphalt.dtb
+├── kernel.config
+├── modules/lib/modules/<kernelrelease>/
+└── SHA256SUMS.txt
+```
 
-### 2. 从源码手工组装完整系统（DIY 指南）
+如果在已经打好补丁的同一份源码树上改完重新编，可以加 `SKIP_PATCH=1 ./scripts/build-kernel.sh`。
 
-由于版权与安全边界限制，本仓库不包含原厂闭源固件或预打包系统镜像；开发者需从本机分区自行提取固件并按需搭建用户态桌面。完整步骤请参阅 **[docs/MANUAL-INSTALL.zh-CN.md](docs/MANUAL-INSTALL.zh-CN.md)**（[English](docs/MANUAL-INSTALL.md)）及 **[docs/TUNING-NOTES.zh-CN.md](docs/TUNING-NOTES.zh-CN.md)**。
+## 在平板上安装与启动
 
----
+刷机前需要解锁 Bootloader（`fastboot getvar unlocked` 返回 `yes`）。动手前如果只想先核对底层型号、槽位和锁状态，可以用这个纯浏览器本地只读工具：[tool.codecodev.com/adb/#preflight](https://tool.codecodev.com/adb/#preflight)。
 
-## 官网、技术专栏与开发进度
+从备份、提固件、做 Ubuntu 根文件系统、分区、打包 `boot_b` / `vendor_boot_b` / `dtbo_b` 到切槽救砖的完整步骤，见 **[docs/MANUAL-INSTALL.zh-CN.md](docs/MANUAL-INSTALL.zh-CN.md)**。
 
-- **完整项目介绍、实机演示与开发进度**：[rom.codecodev.com/y700-ubuntu/](https://rom.codecodev.com/y700-ubuntu/)
-- **免费浏览器 WebUSB 刷前体检**（纯本地只读核验型号与 BL 锁态）：[tool.codecodev.com/adb/#preflight](https://tool.codecodev.com/adb/#preflight)
-- **深度技术长文**：[自研 VPU20 硬编与 PMK8350 硬件可写 RTC](https://codecodev.com/guides/y700-vpu20-encode-and-rtc/) · [短边 USB-C 与小鸡 G8 免搭电直连](https://codecodev.com/guides/y700-short-edge-usb-g8/) · [25 项硬件实测与排查](https://codecodev.com/guides/y700-ubuntu-hardware/) · [多系统架构与救砖说明](https://codecodev.com/guides/y700-multiboot/)
+**动手前务必完整备份 `persist` 分区**，里面存着每台机器独有的双扬声器出厂校准数据，弄丢了没法拿别人机器的补。
 
----
+## 折腾记录与文档
 
-## 致谢与协议
+- [手工安装与启动指南](docs/MANUAL-INSTALL.zh-CN.md) — 固件路径、Ubuntu rootfs、三镜像打包与恢复
+- [硬件适配状态](docs/HARDWARE-STATUS.md) — 各子系统驱动、依赖条件和已知限制
+- [性能测试记录](docs/BENCHMARKS.md) — 7.3.0-rc3 到 7.3.11 同机对比和整机基准
+- [桌面、影音与游戏调优笔记](docs/TUNING-NOTES.zh-CN.md) — mpv、浏览器 VA-API、Turnip、休眠和 Wi-Fi 排障
+- [VPU20 硬件编码与 PMK8350 RTC](docs/VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md) — 为什么硬编首帧会复位，以及为什么 `rtc-offset@bc` 会报 `-ERANGE`
+- [短边 USB-C 与小鸡 G8 逆向记录](docs/SHORT-EDGE-USB-AND-G8-FIX.zh-CN.md) — `GPIO 88`、ADSP 日志、SC2150 固件分析与 `GPIO 28/29` 接管思路
+- [用户态补丁说明](patches/userspace/README.md) — 6 个补丁对应的上游项目与许可
 
-- 本仓库内核补丁、设备树与构建脚本采用 **GPL-2.0** 协议（见 [LICENSE](LICENSE)）；配套用户态补丁遵循各自上游开源协议（见 [patches/userspace/README.md](patches/userspace/README.md)）。
-- 完整组件许可归属与厂商固件/分发边界说明见 **[LICENSING.zh-CN.md](LICENSING.zh-CN.md)**（[English](LICENSING.md)）。
-- 致谢上游社区：[`alghiffaryfa19/asphalt-mainline`](https://github.com/alghiffaryfa19/asphalt-mainline)、`linux-msm` 高通主线维护者、Linaro `audioreach-topology`、`libcamera`、`PipeWire` 与 `iio-sensor-proxy`。
-- 本项目为个人独立技术研究，与联想、高通等厂商无官方关联。
+## 实机截图
+
+以下截图拍自我平时使用的完整 Ubuntu 桌面环境（包含上文提到的控制中心、快捷磁贴和桌面工具），只编本仓库内核加原生 Ubuntu 界面会不一样。完整录屏在 [rom.codecodev.com/y700-ubuntu/#showcase](https://rom.codecodev.com/y700-ubuntu/#showcase)。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/zh/control-center.jpg" alt="硬件控制中心与快捷磁贴"><br>
+      <sub>硬件控制中心与快捷磁贴（桌面层组件，不在本仓库）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/demos/vscode-144hz.jpg" alt="在平板上用 VS Code 编辑设备树"><br>
+      <sub>在平板上直接用 ARM64 VS Code 改设备树</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/demos/4k60-hevc.jpg" alt="mpv 使用 VA-API 播放 4K60 HEVC 视频"><br>
+      <sub>mpv + Iris VA-API 硬解 100 Mbps 4K60 HEVC</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/demos/3d-deep-sleep.jpg" alt="GPU 3D 渲染与 s2idle 深睡统计"><br>
+      <sub>GPU 3D 渲染与 s2idle 深睡统计</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/zh/steam-gaming.jpg" alt="Steam 大屏模式"><br>
+      <sub>Steam 大屏模式</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/demos/sekiro.jpg" alt="通过 FEX-Emu 和 Proton 运行《只狼》"><br>
+      <sub>Steam + Proton + FEX-Emu（Turnip Vulkan Thunking）运行《只狼》</sub>
+    </td>
+  </tr>
+</table>
+
+## 许可与致谢
+
+- 内核补丁、设备树、配置和脚本遵循 Linux 内核许可（GPL-2.0，见 [LICENSE](LICENSE)，各文件保留原有 SPDX 标识）；用户态补丁遵循对应上游项目的开源协议。详情见 [LICENSING.zh-CN.md](LICENSING.zh-CN.md)。
+- 感谢 [alghiffaryfa19/asphalt-mainline](https://github.com/alghiffaryfa19/asphalt-mainline) 打下的基础，以及 `linux-msm`、Mesa、PipeWire、`libcamera`、`iio-sensor-proxy` 和 Linaro `audioreach-topology` 的维护者。
+- 这是个人维护的项目，与联想、高通没有任何官方关联。
