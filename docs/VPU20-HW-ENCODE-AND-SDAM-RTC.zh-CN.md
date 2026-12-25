@@ -52,7 +52,6 @@ iris-secure-arp aa00000.video-codec:secure-arp: static no-map secure ARP ready: 
 ### 已知限制
 
 - 固件要求输出宽度按 **128 像素对齐**；
-- SM8475 芯片没有 AV1 硬件编解码模块；
 - 异常释放被隔离的切片要等重启才会归还，正常会话退出不受影响；
 - `0xb0200000` 是对照 `TB320FC` 的 `/proc/iomem` 选的地址，移植到其他 SM8475 机型前必须重新核对内存布局，不能照抄。
 

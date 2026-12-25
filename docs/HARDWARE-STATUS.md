@@ -33,7 +33,7 @@ The **Requires** column below explicitly separates what comes directly from this
 
 ## Known Hardware & Firmware Limits
 
-1. **No AV1 hardware codec**: Snapdragon 8+ Gen 1 (`SM8475` / VPU20) supports H.264, HEVC (encode & decode), and VP9 (decode) in hardware; AV1 runs on CPU. VPU20 hardware encode also requires 128-pixel width alignment.
+1. **VPU20 hardware encode alignment**: `vpu20_4v.mbn` requires 128-pixel output width alignment for hardware H.264 / HEVC encoding.
 2. **Active stylus (`NT36523N`)**: Kernel scanning and input reporting are wired in patch `0003`, but real-pen validation is still pending.
 3. **10-bit `p010` zero-copy DMABUF on Turnip**: Direct `vaapi[p010]` DMABUF import into Turnip Vulkan can currently trigger an SMMU/GPU reset on SM8475; use `mpv --hwdec=vaapi-copy` for 10-bit HEVC until upstream Turnip matures.
 4. **Short-edge `SC2150` (`adsp.b14`) VCONN bug**: Lenovo's signed ADSP firmware toggles VCONN before CC polarity while leaving DRP enabled, causing cold-start pass-through controllers (`CC1=Ra, CC2=Rd`) to drop every 2.5 ms on both Android and Linux. Hardware details and software workaround are documented in [SHORT-EDGE-USB-AND-G8-FIX.md](SHORT-EDGE-USB-AND-G8-FIX.md).

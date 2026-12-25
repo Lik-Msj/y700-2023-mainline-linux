@@ -52,7 +52,6 @@ Stability checks:
 ### Known Limits
 
 - Output width must be **128-pixel aligned** for `vpu20_4v.mbn`.
-- SM8475 has no hardware AV1 codec.
 - Any slice quarantined after an abnormal firmware failure stays unavailable until reboot.
 - `0xb0200000` was chosen from `TB320FC`'s `/proc/iomem`; do not copy it blindly to another SM8475 device without auditing its memory map first.
 

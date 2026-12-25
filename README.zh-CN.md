@@ -45,7 +45,7 @@
 | 主动式手写笔 | 🟡 | NT36523N SPI 驱动已写入补丁 0003（压感、倾角、悬停、侧键），我手上还没拿到实体笔，未做真笔验证 |
 | GPU | ✅ | Adreno 730，最高 900 MHz。补丁 0009 修了 UBWC 配置、GMU HFI 中断竞态与故障死锁；配合 Mesa 26.2.4 已不再需要全局 `TU_DEBUG=flushall` |
 | 存储 | ✅ | UFS 3.1，支持 850 MHz OPP（顺序冷读约 1.4–1.6 GB/s），已测 `s2idle` 唤醒后的读写一致性 |
-| 视频解码 | ✅ | Iris VA-API，100 Mbps 4K60 HEVC 不丢帧；浏览器播 8K30 需要用户态补丁 0006。SM8475 没有 AV1 硬件编解码 |
+| 视频解码 | ✅ | Iris VA-API，100 Mbps 4K60 HEVC 不丢帧；浏览器播 8K30 需要用户态补丁 0006 |
 | 视频编码 | ✅ | Iris VPU20 H.264 / HEVC，用一块 2 MiB `no-map` 保留内存做 Secure ARP 缓冲（`iris_secure_arp.c`），1080p HEVC 约 242 FPS（宽度需 128 对齐），见 [VPU20 与 RTC 文档](docs/VPU20-HW-ENCODE-AND-SDAM-RTC.zh-CN.md) |
 | RTC | ✅ | PMK8350 原始 RTC 在 Linux 下只读，改用 `pmk8350_sdam_2@0x74` 保存 4 字节偏移，断网冷重启和长按强重启都能保留时间 |
 | 休眠与唤醒 | ✅ | `s2idle` 可进 AOP 深睡（纯电池驻留约 80%，待机约 1.3%/h），支持 USB 插电唤醒和 `rtcwake` |

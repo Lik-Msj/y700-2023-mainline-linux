@@ -45,7 +45,7 @@ The table below covers only what this kernel tree and its 6 companion userspace 
 | Active stylus | 🟡 | NT36523N SPI driver implemented in patch 0003 (pressure, tilt, hover, side buttons), but I do not have a physical pen to test it yet |
 | GPU | ✅ | Adreno 730 up to 900 MHz. Patch 0009 fixes UBWC restore, GMU HFI IRQ races, and fault-capture deadlocks; with Mesa 26.2.4, global `TU_DEBUG=flushall` is no longer needed |
 | Storage | ✅ | UFS 3.1 with 850 MHz OPP (~1.4–1.6 GB/s cold sequential read), tested across `s2idle` resume |
-| Video decode | ✅ | Iris VA-API decodes 100 Mbps 4K60 HEVC with zero drops; smooth browser 8K30 needs userspace patch 0006. SM8475 has no AV1 hardware codec |
+| Video decode | ✅ | Iris VA-API decodes 100 Mbps 4K60 HEVC with zero drops; smooth browser 8K30 needs userspace patch 0006 |
 | Video encode | ✅ | Iris VPU20 H.264 / HEVC using a static 2 MiB `no-map` Secure ARP pool (`iris_secure_arp.c`), ~242 FPS at 1080p HEVC (128-px width alignment required). See [VPU20 & RTC notes](docs/VPU20-HW-ENCODE-AND-SDAM-RTC.md) |
 | RTC | ✅ | Raw PMK8350 RTC is read-only to Linux; storing a 4-byte offset in `pmk8350_sdam_2@0x74` keeps wall-clock time across cold and hard reboots |
 | Deep sleep | ✅ | `s2idle` enters AOP deep sleep (~80% AOSD/CXSD residency, ~1.3%/h standby on battery), with USB plug-in wakeup and `rtcwake` |
