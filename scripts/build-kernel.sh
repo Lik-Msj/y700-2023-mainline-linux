@@ -8,8 +8,10 @@
 #   ODIR          Out-of-tree kernel build directory (default: ./build/kernel)
 #   OUT           Output artifact directory (default: ./out)
 #   CROSS_COMPILE Cross-compiler prefix (default: aarch64-linux-gnu- on non-arm64 hosts)
-#   JOBS          Parallel make jobs (default: nproc)
-#   SKIP_PATCH    Set to 1 if KDIR already has patches applied
+#   JOBS              Parallel make jobs (default: nproc)
+#   SKIP_PATCH        Set to 1 if KDIR already has patches applied
+#   KBUILD_BUILD_USER Kernel banner build user (default: codecodev)
+#   KBUILD_BUILD_HOST Kernel banner build host (default: build)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,6 +25,11 @@ ODIR="${ODIR:-$REPO_ROOT/build/kernel}"
 OUT="${OUT:-$REPO_ROOT/out}"
 JOBS="${JOBS:-$(nproc)}"
 SKIP_PATCH="${SKIP_PATCH:-0}"
+
+# Sanitize embedded /proc/version build user@host so local machine identity
+# is not baked into compiled kernel binaries by default.
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-codecodev}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-build}"
 
 if [[ "$(uname -m)" == "aarch64" ]]; then
   CROSS_COMPILE="${CROSS_COMPILE:-}"
@@ -54,6 +61,10 @@ if [[ "$SKIP_PATCH" != "1" ]]; then
 fi
 
 mkdir -p "$ODIR" "$OUT"
+KDIR_ABS="$(cd "$KDIR" && pwd -P)"
+ODIR_ABS="$(cd "$ODIR" && pwd -P)"
+PREFIX_FLAGS="-ffile-prefix-map=${KDIR_ABS}=. -ffile-prefix-map=${ODIR_ABS}=."
+export KCFLAGS="${KCFLAGS:+${KCFLAGS} }${PREFIX_FLAGS}"
 
 echo "==> Configuring kernel from configs/y700-asphalt.defconfig..."
 cp "$REPO_ROOT/configs/y700-asphalt.defconfig" "$ODIR/.config"
