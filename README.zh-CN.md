@@ -51,7 +51,7 @@
 | 休眠与唤醒 | ✅ | `s2idle` 可进 AOP 深睡（纯电池驻留约 80%，待机约 1.3%/h），支持 USB 插电唤醒和 `rtcwake` |
 | 充电与旁路 | ✅ | 短边 PD/PPS 快充；PMIC 旁路供电（`inhibit-charge` / `force-discharge`）通过 `power_supply` sysfs 暴露 |
 | 双 USB-C 与扩展 | ✅ | 长边 USB 3（10 Gbps）+ DP 外接屏；短边 USB 2.0 需切 `TLMM GPIO 88`；MicroSD 卡槽可用 |
-| 音频与马达 | ✅ | 双 CS35L45A 扬声器（需提取本机 `persist` 校准）、WCD938x 麦克风、双 AW86927 线性马达（含 F0 校准）；DP 音频需用户态补丁 0004 和 UCM2 |
+| 音频与马达 | ✅ | 双 CS35L45A 扬声器（需提取本机 `persist` 校准）、WCD938x 模拟麦克风采集（板载 AMIC1 + AMIC4 双麦，以及 USB-C 耳机 AMIC2；UCM2 采集路由需将 ADC1/2/3 分别接到 SWR_MIC4/5/8）、双 AW86927 线性马达（含 F0 校准）；DP 音频需用户态补丁 0004 和 UCM2 |
 | 摄像头 | ✅ | 13MP / 8MP / 2MP 三摄均能出 30 fps，支持 VCM 对焦和闪光灯；正常色彩与四向旋转需用户态补丁 0001 和 0005 |
 | 无线与传感器 | ✅ | Wi-Fi 6E（ath11k）、蓝牙 5.3、SLPI 传感器、霍尔开关与 CDSP FastRPC 接口；平滑自动旋转、防罗盘空广播与光感死区需用户态补丁 `0009`（累计补丁） |
 

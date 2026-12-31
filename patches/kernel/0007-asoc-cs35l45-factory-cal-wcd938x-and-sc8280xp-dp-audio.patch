@@ -224,6 +224,93 @@ index 7a790d2ac..cb391d763 100644
  };
  
  extern const struct dev_pm_ops cs35l45_pm_ops;
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index a8e83eb60..1c13ac41b 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -271,8 +271,6 @@ struct tx_macro {
+ 	struct hpf_work tx_hpf_work[NUM_DECIMATORS];
+ 	struct tx_mute_work tx_mute_dwork[NUM_DECIMATORS];
+ 	unsigned long active_ch_mask[TX_MACRO_MAX_DAIS];
+-	unsigned long active_ch_cnt[TX_MACRO_MAX_DAIS];
+-	int active_decimator[TX_MACRO_MAX_DAIS];
+ 	struct regmap *regmap;
+ 	struct clk *mclk;
+ 	struct clk *npl;
+@@ -889,19 +887,11 @@ static int tx_macro_tx_mixer_put(struct snd_kcontrol *kcontrol,
+ 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+ 
+ 	if (enable) {
+-		if (tx->active_decimator[dai_id] == dec_id)
++		if (test_and_set_bit(dec_id, &tx->active_ch_mask[dai_id]))
+ 			return 0;
+-
+-		set_bit(dec_id, &tx->active_ch_mask[dai_id]);
+-		tx->active_ch_cnt[dai_id]++;
+-		tx->active_decimator[dai_id] = dec_id;
+ 	} else {
+-		if (tx->active_decimator[dai_id] == -1)
++		if (!test_and_clear_bit(dec_id, &tx->active_ch_mask[dai_id]))
+ 			return 0;
+-
+-		tx->active_ch_cnt[dai_id]--;
+-		clear_bit(dec_id, &tx->active_ch_mask[dai_id]);
+-		tx->active_decimator[dai_id] = -1;
+ 	}
+ 	snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, enable, update);
+ 
+@@ -1179,8 +1169,8 @@ static int tx_macro_get_channel_map(const struct snd_soc_dai *dai,
+ 	case TX_MACRO_AIF1_CAP:
+ 	case TX_MACRO_AIF2_CAP:
+ 	case TX_MACRO_AIF3_CAP:
+-		*tx_slot = tx->active_ch_mask[dai->id];
+-		*tx_num = tx->active_ch_cnt[dai->id];
++		*tx_slot = READ_ONCE(tx->active_ch_mask[dai->id]);
++		*tx_num = hweight32(*tx_slot);
+ 		break;
+ 	default:
+ 		break;
+@@ -1192,22 +1182,13 @@ static int tx_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
+ {
+ 	struct snd_soc_component *component = dai->component;
+ 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+-	u8 decimator;
+-
+-	/* active decimator not set yet */
+-	if (tx->active_decimator[dai->id] == -1)
+-		return 0;
+-
+-	decimator = tx->active_decimator[dai->id];
++	unsigned long channels = READ_ONCE(tx->active_ch_mask[dai->id]);
++	unsigned int decimator;
+ 
+-	if (mute)
+-		snd_soc_component_write_field(component,
+-					      CDC_TXn_TX_PATH_CTL(decimator),
+-					      CDC_TXn_PGA_MUTE_MASK, 0x1);
+-	else
+-		snd_soc_component_update_bits(component,
+-					      CDC_TXn_TX_PATH_CTL(decimator),
+-					      CDC_TXn_PGA_MUTE_MASK, 0x0);
++	for_each_set_bit(decimator, &channels, TX_MACRO_DEC_MAX)
++		snd_soc_component_update_bits(component, CDC_TXn_TX_PATH_CTL(decimator),
++					      CDC_TXn_PGA_MUTE_MASK,
++					      mute ? CDC_TXn_PGA_MUTE_MASK : 0);
+ 
+ 	return 0;
+ }
+@@ -2314,11 +2295,6 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 
+ 	tx->dev = dev;
+ 
+-	/* Set active_decimator default value */
+-	tx->active_decimator[TX_MACRO_AIF1_CAP] = -1;
+-	tx->active_decimator[TX_MACRO_AIF2_CAP] = -1;
+-	tx->active_decimator[TX_MACRO_AIF3_CAP] = -1;
+-
+ 	/* set MCLK and NPL rates */
+ 	ret = clk_set_rate(tx->mclk, MCLK_FREQ);
+ 	if (ret)
 diff --git a/sound/soc/codecs/wcd-common.c b/sound/soc/codecs/wcd-common.c
 index 9016e9745..d0b0186e7 100644
 --- a/sound/soc/codecs/wcd-common.c
@@ -261,10 +348,34 @@ index 9016e9745..d0b0186e7 100644
  	return IRQ_HANDLED;
  }
 diff --git a/sound/soc/codecs/wcd938x-sdw.c b/sound/soc/codecs/wcd938x-sdw.c
-index e5ad36841..5639aa6b3 100644
+index e5ad36841..f911d110b 100644
 --- a/sound/soc/codecs/wcd938x-sdw.c
 +++ b/sound/soc/codecs/wcd938x-sdw.c
-@@ -145,6 +145,9 @@ static int wcd9380_interrupt_callback(struct sdw_slave *slave,
+@@ -87,10 +87,10 @@ int wcd938x_sdw_hw_params(struct wcd938x_sdw_priv *wcd,
+ 			  struct snd_soc_dai *dai)
+ {
+ 	struct sdw_port_config port_config[WCD938X_MAX_SWR_PORTS];
+-	unsigned long ch_mask;
+-	int i, j;
++	unsigned int ch_mask;
++	int i;
+ 
+-	wcd->sconfig.ch_count = 1;
++	wcd->sconfig.ch_count = 0;
+ 	wcd->active_ports = 0;
+ 	for (i = 0; i < WCD938X_MAX_SWR_PORTS; i++) {
+ 		ch_mask = wcd->port_config[i].ch_mask;
+@@ -98,8 +98,7 @@ int wcd938x_sdw_hw_params(struct wcd938x_sdw_priv *wcd,
+ 		if (!ch_mask)
+ 			continue;
+ 
+-		for_each_set_bit(j, &ch_mask, 4)
+-			wcd->sconfig.ch_count++;
++		wcd->sconfig.ch_count += hweight32(ch_mask);
+ 
+ 		port_config[wcd->active_ports] = wcd->port_config[i];
+ 		wcd->active_ports++;
+@@ -145,6 +144,9 @@ static int wcd9380_interrupt_callback(struct sdw_slave *slave,
  {
  	struct wcd938x_sdw_priv *wcd = dev_get_drvdata(&slave->dev);
  
@@ -274,7 +385,7 @@ index e5ad36841..5639aa6b3 100644
  	return wcd_interrupt_callback(slave, wcd->slave_irq, WCD938X_DIGITAL_INTR_STATUS_0,
  				WCD938X_DIGITAL_INTR_STATUS_1, WCD938X_DIGITAL_INTR_STATUS_2);
  }
-@@ -1181,9 +1184,10 @@ static int wcd9380_probe(struct sdw_slave *pdev,
+@@ -1181,9 +1183,10 @@ static int wcd9380_probe(struct sdw_slave *pdev,
  	wcd->sdev = pdev;
  	dev_set_drvdata(dev, wcd);
  
@@ -287,8 +398,91 @@ index e5ad36841..5639aa6b3 100644
  	pdev->prop.lane_control_support = true;
  	pdev->prop.simple_clk_stop_capable = true;
  	if (wcd->is_tx) {
+diff --git a/sound/soc/codecs/wcd938x.c b/sound/soc/codecs/wcd938x.c
+index 9a9ea37ec..721fd3be7 100644
+--- a/sound/soc/codecs/wcd938x.c
++++ b/sound/soc/codecs/wcd938x.c
+@@ -1085,6 +1085,36 @@ static int wcd938x_codec_enable_dmic(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+ 
++static void wcd938x_update_tx_swr_clk_rate(struct snd_soc_component *component,
++					   struct wcd938x_priv *wcd938x)
++{
++	int bank, rate, i = 0, mode = 0;
++
++	bank = sdw_slave_get_current_bank(wcd938x->sdw_priv[AIF1_CAP]->sdev);
++
++	if (test_bit(WCD_ADC1, &wcd938x->status_mask))
++		mode |= tx_mode_bit[wcd938x->tx_mode[WCD_ADC1]];
++	if (test_bit(WCD_ADC2, &wcd938x->status_mask))
++		mode |= tx_mode_bit[wcd938x->tx_mode[WCD_ADC2]];
++	if (test_bit(WCD_ADC3, &wcd938x->status_mask))
++		mode |= tx_mode_bit[wcd938x->tx_mode[WCD_ADC3]];
++	if (test_bit(WCD_ADC4, &wcd938x->status_mask))
++		mode |= tx_mode_bit[wcd938x->tx_mode[WCD_ADC4]];
++
++	if (mode != 0) {
++		for (i = 0; i < ADC_MODE_ULP2; i++) {
++			if (mode & (1 << i)) {
++				i++;
++				break;
++			}
++		}
++	}
++	rate = wcd938x_get_clk_rate(i);
++	wcd938x_set_swr_clk_rate(component, rate, bank);
++	/* Copy clk settings to active bank */
++	wcd938x_set_swr_clk_rate(component, rate, !bank);
++}
++
+ static int wcd938x_tx_swr_ctrl(struct snd_soc_dapm_widget *w,
+ 			       struct snd_kcontrol *kcontrol, int event)
+ {
+@@ -1097,31 +1127,8 @@ static int wcd938x_tx_swr_ctrl(struct snd_soc_dapm_widget *w,
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+-		if (strnstr(w->name, "ADC", sizeof("ADC"))) {
+-			int i = 0, mode = 0;
+-
+-			if (test_bit(WCD_ADC1, &wcd938x->status_mask))
+-				mode |= tx_mode_bit[wcd938x->tx_mode[WCD_ADC1]];
+-			if (test_bit(WCD_ADC2, &wcd938x->status_mask))
+-				mode |= tx_mode_bit[wcd938x->tx_mode[WCD_ADC2]];
+-			if (test_bit(WCD_ADC3, &wcd938x->status_mask))
+-				mode |= tx_mode_bit[wcd938x->tx_mode[WCD_ADC3]];
+-			if (test_bit(WCD_ADC4, &wcd938x->status_mask))
+-				mode |= tx_mode_bit[wcd938x->tx_mode[WCD_ADC4]];
+-
+-			if (mode != 0) {
+-				for (i = 0; i < ADC_MODE_ULP2; i++) {
+-					if (mode & (1 << i)) {
+-						i++;
+-						break;
+-					}
+-				}
+-			}
+-			rate = wcd938x_get_clk_rate(i);
+-			wcd938x_set_swr_clk_rate(component, rate, bank);
+-			/* Copy clk settings to active bank */
+-			wcd938x_set_swr_clk_rate(component, rate, !bank);
+-		}
++		if (strnstr(w->name, "ADC", sizeof("ADC")))
++			wcd938x_update_tx_swr_clk_rate(component, wcd938x);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		if (strnstr(w->name, "ADC", sizeof("ADC"))) {
+@@ -1183,6 +1190,7 @@ static int wcd938x_codec_enable_adc(struct snd_soc_dapm_widget *w,
+ 					      WCD938X_DIGITAL_CDC_ANA_CLK_CTL,
+ 					      WCD938X_ANA_TX_DIV2_CLK_EN_MASK, 1);
+ 		set_bit(w->shift, &wcd938x->status_mask);
++		wcd938x_update_tx_swr_clk_rate(component, wcd938x);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		snd_soc_component_write_field(component, WCD938X_DIGITAL_CDC_ANA_CLK_CTL,
 diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
-index 4d48e1012..dcf0ccd79 100644
+index 4d48e1012..5bf27179a 100644
 --- a/sound/soc/qcom/sc8280xp.c
 +++ b/sound/soc/qcom/sc8280xp.c
 @@ -58,6 +58,14 @@ static const struct snd_soc_dapm_widget max98090_dapm_widgets[] = {
@@ -354,7 +548,62 @@ index 4d48e1012..dcf0ccd79 100644
  		}
  		break;
  	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
-@@ -518,6 +530,17 @@ static const struct qcom_snd_soc_common sm8450_priv_data = {
+@@ -342,6 +354,54 @@ static int ayaneo_ps2_snd_prepare(struct snd_pcm_substream *substream)
+ 					   ayaneo_ps2_channels_mapping);
+ }
+ 
++/* Map the active TX macro decimators to the PCM capture channels. */
++static int y700_snd_prepare(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai;
++	unsigned int tx_channels[APM_PORT_MAX_AUDIO_CHAN_CNT] = {};
++	unsigned int tx_num = 0, tx_slots = 0;
++	unsigned int channels = substream->runtime->channels;
++	unsigned int mapped = 0;
++	int i, ret;
++
++	if (cpu_dai->id != TX_CODEC_DMA_TX_3)
++		return 0;
++
++	if (!channels || channels > 2)
++		return -EINVAL;
++
++	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		if (!codec_dai->driver->ops ||
++		    !codec_dai->driver->ops->get_channel_map)
++			continue;
++
++		ret = snd_soc_dai_get_channel_map(codec_dai, &tx_num,
++						  &tx_slots, NULL, NULL);
++		if (ret)
++			return ret;
++		break;
++	}
++
++	if (!tx_num || tx_num < channels)
++		return -EINVAL;
++
++	for (i = 0; i < APM_PORT_MAX_AUDIO_CHAN_CNT && mapped < channels; i++) {
++		if (!(tx_slots & (1U << i)))
++			continue;
++
++		tx_channels[i] = mapped ? PCM_CHANNEL_FR : PCM_CHANNEL_FL;
++		mapped++;
++	}
++
++	if (mapped != channels)
++		return -EINVAL;
++
++	return snd_soc_dai_set_channel_map(cpu_dai, ARRAY_SIZE(tx_channels),
++					   tx_channels, 0, NULL);
++}
++
+ static int sc8280xp_snd_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+@@ -518,6 +578,18 @@ static const struct qcom_snd_soc_common sm8450_priv_data = {
  			 SND_SOC_DAIFMT_I2S,
  };
  
@@ -362,6 +611,7 @@ index 4d48e1012..dcf0ccd79 100644
 +	.driver_name = "sm8475",
 +	.dapm_widgets = y700_dapm_widgets,
 +	.num_dapm_widgets = ARRAY_SIZE(y700_dapm_widgets),
++	.snd_prepare = y700_snd_prepare,
 +	.wcd_jack = true,
 +	.mi2s_bclk_enable = true,
 +	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
@@ -372,7 +622,7 @@ index 4d48e1012..dcf0ccd79 100644
  static const struct qcom_snd_soc_common sm8475_priv_data = {
  	.driver_name = "sm8475",
  	.dapm_widgets = sc8280xp_dapm_widgets,
-@@ -559,6 +582,7 @@ static const struct qcom_snd_soc_common sm8750_priv_data = {
+@@ -559,6 +631,7 @@ static const struct qcom_snd_soc_common sm8750_priv_data = {
  };
  
  static const struct of_device_id snd_sc8280xp_dt_match[] = {

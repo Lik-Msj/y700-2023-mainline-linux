@@ -880,7 +880,16 @@
 	wcd_tx: codec@0,3 {
 		compatible = "sdw20217010d00";
 		reg = <0 3>;
-		qcom,tx-port-mapping = <1 1 2 3>;
+		qcom,tx-port-mapping = <2 3 2 3>;
+	};
+};
+
+&tx_swr_active {
+	clk-pins {
+		drive-strength = <4>;
+	};
+	data-pins {
+		drive-strength = <4>;
 	};
 };
 
@@ -900,14 +909,14 @@
 			"Speaker Right", "SPK2 SPK",
 			"IN1_HPHL", "HPHL_OUT",
 			"IN2_HPHR", "HPHR_OUT",
+			"AMIC1", "Analog Mic1",
 			"AMIC1", "MIC BIAS1",
 			"AMIC2", "MIC BIAS2",
-			"AMIC3", "MIC BIAS3",
+			"AMIC4", "Analog Mic4",
 			"AMIC4", "MIC BIAS3",
-			"TX SWR_INPUT0", "ADC1_OUTPUT",
-			"TX SWR_INPUT1", "ADC2_OUTPUT",
-			"TX SWR_INPUT0", "ADC3_OUTPUT",
-			"TX SWR_INPUT1", "ADC4_OUTPUT";
+			"TX SWR_INPUT4", "ADC1_OUTPUT",
+			"TX SWR_INPUT5", "ADC2_OUTPUT",
+			"TX SWR_INPUT8", "ADC3_OUTPUT";
 
 	speaker-playback-dai-link {
 		link-name = "Speaker Playback";
@@ -1038,7 +1047,7 @@
 		function = "gpio";
 		drive-strength = <16>;
 		bias-disable;
-		output-low;
+		output-high;
 	};
 
 	haptic_l_int_default: haptic-l-int-default-state {

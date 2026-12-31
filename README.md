@@ -51,7 +51,7 @@ The table below covers only what this kernel tree and its 9 companion userspace 
 | Deep sleep | ✅ | `s2idle` enters AOP deep sleep (~80% AOSD/CXSD residency, ~1.3%/h standby on battery), with USB plug-in wakeup and `rtcwake` |
 | Charging & bypass | ✅ | Short-edge PD/PPS charging; PMIC bypass (`inhibit-charge` / `force-discharge`) exposed via `power_supply` sysfs |
 | Dual USB-C & SD | ✅ | Long-edge USB 3 (10 Gbps) + DisplayPort out; short-edge USB 2.0 requires toggling `TLMM GPIO 88`; MicroSD works |
-| Audio & haptics | ✅ | Dual CS35L45A speakers (requires per-unit `persist` calibration), WCD938x mic, dual AW86927 haptics (with F0 calibration); DP audio requires userspace patch 0004 + UCM2 |
+| Audio & haptics | ✅ | Dual CS35L45A speakers (requires per-unit `persist` calibration), WCD938x analog capture (dual onboard AMIC1 + AMIC4 and USB-C headset AMIC2; UCM2 capture routes use SWR_MIC4/5/8 for ADC1/2/3), dual AW86927 haptics (with F0 calibration); DP audio requires userspace patch 0004 + UCM2 |
 | Cameras | ✅ | 13MP / 8MP / 2MP sensors run at 30 fps with VCM autofocus and flash; usable color and 4-way orientation require userspace patches 0001 and 0005 |
 | Wireless & sensors | ✅ | Wi-Fi 6E (`ath11k`), Bluetooth 5.3, SLPI sensors, Hall switch, and CDSP FastRPC; smooth auto-rotation and ALS deadband need userspace patch `0009` (cumulative) |
 
