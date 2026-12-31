@@ -679,22 +679,24 @@
 	status = "okay";
 
 	touchscreen@0 {
-		compatible = "novatek,nt36523n-spi";
+		compatible = "novatek,nt36523n-ts";
 		reg = <0>;
 		spi-max-frequency = <9600000>;
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <21 IRQ_TYPE_EDGE_RISING>;
-		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
 		firmware-name = "novatek/lenovo-tb320fc.bin";
 		panel = <&display_panel>;
 
-		pinctrl-0 = <&ts_reset_active>, <&ts_int_active>;
-		pinctrl-1 = <&ts_reset_suspend>, <&ts_int_suspend>;
+		pinctrl-0 = <&ts_int_active>;
+		pinctrl-1 = <&ts_int_suspend>;
 		pinctrl-names = "default", "sleep";
 
-		touchscreen-size-x = <16001>;
-		touchscreen-size-y = <25601>;
+		touchscreen-size-x = <1600>;
+		touchscreen-size-y = <2560>;
+		touchscreen-x-mm = <118>;
+		touchscreen-y-mm = <190>;
+		novatek,pen-support;
 	};
 };
 
@@ -1357,23 +1359,8 @@
 		output-disable;
 	};
 
-	ts_reset_active: touchscreen-reset-active-state {
-		pins = "gpio20";
-		function = "gpio";
-		drive-strength = <8>;
-		bias-pull-up;
-		output-low;
-	};
-
 	ts_int_suspend: touchscreen-int-suspend-state {
 		pins = "gpio21";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-down;
-	};
-
-	ts_reset_suspend: touchscreen-reset-suspend-state {
-		pins = "gpio20";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-down;

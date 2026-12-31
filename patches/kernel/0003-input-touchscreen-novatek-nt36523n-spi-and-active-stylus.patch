@@ -1,9 +1,9 @@
 From: CodeCodeV <dev@codecodev.com>
-Subject: [PATCH] Input: novatek-nt36523n-spi: add Y700 TDDI touch driver with wake hardening and active stylus protocol
+Subject: [PATCH] Input: novatek-nt36523n: add Y700 TDDI touch driver with wake hardening and active stylus protocol
 
 ---
 diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
-index 9b9ae8ac3..dce80453f 100644
+index 9b9ae8a..52b6611 100644
 --- a/drivers/input/touchscreen/Kconfig
 +++ b/drivers/input/touchscreen/Kconfig
 @@ -701,6 +701,18 @@ config TOUCHSCREEN_NOVATEK_NVT_TS
@@ -20,1706 +20,1558 @@ index 9b9ae8ac3..dce80453f 100644
 +	  touchscreen controller connected over SPI.
 +
 +	  To compile this driver as a module, choose M here: the module will be
-+	  called novatek-nt36523n-spi.
++	  called novatek-nt36523n.
 +
  config TOUCHSCREEN_IMAGIS
  	tristate "Imagis touchscreen support"
  	depends on I2C
 diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
-index bfd9de833..f9b5bdcaa 100644
+index bfd9de8..018c53c 100644
 --- a/drivers/input/touchscreen/Makefile
 +++ b/drivers/input/touchscreen/Makefile
 @@ -69,6 +69,7 @@ obj-$(CONFIG_TOUCHSCREEN_MMS114)	+= mms114.o
  obj-$(CONFIG_TOUCHSCREEN_MSG2638)	+= msg2638.o
  obj-$(CONFIG_TOUCHSCREEN_MTOUCH)	+= mtouch.o
  obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS)	+= novatek-nvt-ts.o
-+obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NT36523N_SPI) += novatek-nt36523n-spi.o
++obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NT36523N_SPI) += novatek-nt36523n.o
  obj-$(CONFIG_TOUCHSCREEN_HP600)		+= hp680_ts_input.o
  obj-$(CONFIG_TOUCHSCREEN_HP7XX)		+= jornada720_ts.o
  obj-$(CONFIG_TOUCHSCREEN_IPAQ_MICRO)	+= ipaq-micro-ts.o
-diff --git a/drivers/input/touchscreen/novatek-nt36523n-spi.c b/drivers/input/touchscreen/novatek-nt36523n-spi.c
+diff --git a/drivers/input/touchscreen/novatek-nt36523n.c b/drivers/input/touchscreen/novatek-nt36523n.c
 new file mode 100644
-index 000000000..b0d1bc1a3
+index 0000000..ece941b
 --- /dev/null
-+++ b/drivers/input/touchscreen/novatek-nt36523n-spi.c
-@@ -0,0 +1,1680 @@
-+// SPDX-License-Identifier: GPL-2.0-only
++++ b/drivers/input/touchscreen/novatek-nt36523n.c
+@@ -0,0 +1,1532 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
-+ * Minimal Novatek NT36523N SPI touchscreen foundation
++ * Novatek NT36523N SPI touchscreen controller.
 + *
-+ * Copyright (C) 2010-2021 Novatek, Inc.
-+ * Copyright (C) 2026 dianqk
++ * The touch MCU shares power/reset with the display and boots from volatile
++ * SRAM. Follow the panel so its firmware is loaded after every power cycle.
++ * Register and packet formats are based on Novatek's GPL NT36xxx driver.
 + */
 +
 +#include <linux/delay.h>
-+#include <linux/bits.h>
 +#include <linux/firmware.h>
-+#include <linux/gpio/consumer.h>
 +#include <linux/input.h>
 +#include <linux/input/mt.h>
 +#include <linux/input/touchscreen.h>
 +#include <linux/interrupt.h>
-+#include <linux/kernel.h>
-+#include <linux/jiffies.h>
 +#include <linux/module.h>
-+#include <linux/moduleparam.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/property.h>
-+#include <linux/sizes.h>
-+#include <linux/slab.h>
 +#include <linux/spi/spi.h>
-+#include <linux/string.h>
 +#include <linux/unaligned.h>
 +#include <linux/workqueue.h>
 +
 +#include <drm/drm_panel.h>
 +
-+#define NVT_ENG_RESET_ADDR	0x7fff80
-+#define NVT_CHIP_VER_TRIM_ADDR	0x03f004
-+#define NVT_SWRST_SIF_ADDR	0x03f0fe
++#define NVT_EVENT		0x2fd00
++#define NVT_HOST_CMD		(NVT_EVENT + 0x50)
++#define NVT_RESET_COMPLETE	(NVT_EVENT + 0x60)
++#define NVT_FW_INFO		(NVT_EVENT + 0x78)
++#define NVT_TRIM			0x3f004
++#define NVT_SW_RESET		0x3f0fe
++#define NVT_BOOT_READY		0x3f10d
++#define NVT_ACI_CLEAR		0x3f705
++#define NVT_AUTO_COPY		0x3f7e8
++#define NVT_DMA_STATUS		0x3f7f1
++#define NVT_DMA_CONTROL		0x3f7d0
++#define NVT_SRAM_SIZE		0x40000
++#define NVT_TRANSFER_SIZE	1024
++#define NVT_FIRMWARE_BURST_SIZE	(63 * 1024)
++#define NVT_STARTUP_DELAY_MS	50
++#define NVT_STARTUP_RETRY_MS	100
++#define NVT_STARTUP_ATTEMPTS	3
++#define NVT_REPORT_SIZE		108
++#define NVT_CHECKSUM_SIZE	65
++#define NVT_MAX_CONTACTS		10
++#define NVT_COORD_SCALE		10
++#define NVT_MAX_PARTITIONS	64
++#define NVT_FW_SECTOR_SIZE	4096
++#define NVT_PEN_FORMAT		1
++#define NVT_PEN_NONE		0xff
++#define NVT_STYLUS_EVENT	30	/* frame[0] >> 3 */
++#define NVT_STYLUS_FUNCPAGE	5
 +
-+#define NVT_ID_LEN		6
-+#define NVT_XFER_MAX		110
++static bool pen_enabled;
++module_param(pen_enabled, bool, 0444);
++MODULE_PARM_DESC(pen_enabled, "Initial firmware pen mode (runtime: pen_mode in sysfs)");
 +
-+#define NVT_EVENT_BUF_ADDR	0x02fd00
-+#define NVT_BOOT_READY_ADDR	0x03f10d
-+#define NVT_G_ILM_CRC_ADDR	0x03f100
-+#define NVT_G_DLM_CRC_ADDR	0x03f104
-+#define NVT_BLD_DEST_ADDR	0x03f114
-+#define NVT_ILM_LENGTH_ADDR	0x03f118
-+#define NVT_R_ILM_CRC_ADDR	0x03f120
-+#define NVT_R_DLM_CRC_ADDR	0x03f124
-+#define NVT_ILM_DEST_ADDR	0x03f128
-+#define NVT_DLM_DEST_ADDR	0x03f12c
-+#define NVT_DLM_LENGTH_ADDR	0x03f130
-+#define NVT_BLD_CRC_STATUS_ADDR	0x03f133
-+#define NVT_DMA_CRC_STATUS_ADDR	0x03f134
-+#define NVT_BLD_LENGTH_ADDR	0x03f138
-+#define NVT_SPI_DMA_SETUP_ADDR	0x03f7d0
-+#define NVT_TX_AUTO_COPY_ADDR	0x03f7e8
-+#define NVT_SPI_DMA_TX_INFO_ADDR	0x03f7f1
-+#define NVT_ACI_ERROR_FLAG_ADDR	0x03f705
-+#define NVT_HISTORY_EVENT0_ADDR	0x038d54
-+#define NVT_HISTORY_EVENT1_ADDR	0x038d94
-+
-+#define NVT_EVENT_HOST_CMD	0x50
-+#define NVT_EVENT_RESET_COMPLETE	0x60
-+#define NVT_EVENT_FWINFO		0x78
-+
-+#define NVT_FW_TRANSFER_MAX	(63 * SZ_1K)
-+#define NVT_PID_TB320FC		0x6066
-+#define NVT_MAX_TOUCHES		10
-+#define NVT_POINT_DATA_LEN	108
-+#define NVT_POINT_CHECKSUM_LEN	65
-+#define NVT_TOUCH_RECORD_LEN	6
-+#define NVT_TOUCH_MAX_X		16000
-+#define NVT_TOUCH_MAX_Y		25600
-+#define NVT_TOUCH_MAX_PRESSURE	1000
-+#define NVT_WDT_FRAME_LIMIT	11
-+
-+#define NVT_HOST_CMD_PEN_STATE	0x7b
-+#define NVT_PEN_STATE_DISABLE	0x00
-+#define NVT_PEN_STATE_ENABLE	0x01
-+
-+#define NVT_STYLUS_EVENT_ID	0x1e
-+#define NVT_STYLUS_EVENT_SUBTYPE	0x05
-+
-+#define NVT_PEN_DATA_OFFSET	65
-+#define NVT_PEN_FORMAT_ID_ACTIVE	0x01
-+#define NVT_PEN_FORMAT_ID_IDLE	0xf0
-+#define NVT_PEN_FORMAT_ID_LEAVE	0xff
-+
-+#define NVT_PEN_MAX_PRESSURE	4095
-+#define NVT_PEN_MAX_DISTANCE	1
-+#define NVT_PEN_TILT_MIN	(-60)
-+#define NVT_PEN_TILT_MAX	60
-+#define NVT_PEN_TILT_RES	57 /* units per radian (1 degree per unit) */
-+#define NVT_PANEL_WIDTH_MM	118
-+#define NVT_PANEL_HEIGHT_MM	190
-+
-+static bool pen_enable = true;
-+module_param(pen_enable, bool, 0644);
-+MODULE_PARM_DESC(pen_enable,
-+		 "Enable NT36523N active stylus scanning (default: true)");
-+
-+#define NVT_FW_END_FLAG_LEN	3
-+#define NVT_FW_HEADER_MIN	0x30
-+#define NVT_FW_INFO_SIZE	0x10
-+#define NVT_FW_MAX_PARTITIONS	64
-+
-+struct nvt_fw_partition {
-+	u32 bin_addr;
-+	u32 sram_addr;
++struct nvt_partition {
++	u32 offset;
++	u32 address;
 +	u32 size;
 +	u32 crc;
 +};
 +
-+struct nvt_fw_layout {
-+	struct nvt_fw_partition *partitions;
-+	size_t size;
-+	u32 header_size;
-+	u8 version;
-+	u8 num_partitions;
-+	u8 num_nonempty;
-+	bool cascade;
-+};
-+
-+enum nvt_recovery_state {
-+	NVT_RECOVERY_ELIGIBLE,
-+	NVT_RECOVERY_PENDING,
-+	NVT_RECOVERY_COMPLETE,
-+	NVT_RECOVERY_STOPPED,
-+};
-+
-+struct nvt_nt36523n {
++struct nvt_ts {
 +	struct spi_device *spi;
-+	struct gpio_desc *reset_gpio;
-+	struct drm_panel_follower panel_follower;
 +	struct input_dev *input;
-+	struct input_dev *pen_input;
++	struct input_dev *pen;
 +	struct touchscreen_properties prop;
 +	struct touchscreen_properties pen_prop;
-+	struct work_struct recovery_work;
-+	/* Serializes panel lifecycle and teardown state. */
-+	struct mutex state_lock;
-+	const char *firmware_name;
-+	u8 *tx_buf;
-+	u8 *rx_buf;
-+	bool input_registered;
-+	bool pen_registered;
-+	bool pen_enabled;
-+	bool pen_active;
++	struct drm_panel_follower follower;
++	const struct firmware *firmware;
++	struct nvt_partition *partitions;
++	unsigned int num_partitions;
++	struct mutex state_lock;	/* panel follower callbacks vs. startup work */
++	struct mutex io_lock;		/* SPI access: IRQ thread, start/stop, release work */
++	struct delayed_work release_work;
++	struct delayed_work startup_work;
++	struct work_struct deferred_work;	/* report raised while suspended */
++	unsigned long active_slots;
++	unsigned long wake_gesture_at;	/* jiffies of the last wake gesture */
++	unsigned long gesture_since;	/* jiffies of the 0x13 command */
++	bool wake_gesture;
++	bool invalid_report;
++	bool prepared;
++	bool enabled;
++	bool suspended;
 +	bool running;
++	bool gesture_mode;
++	bool wake_armed;
++	bool irq_deferred;
++	bool faulted;
 +	bool stopping;
-+	bool logged_bad_packet;
-+	bool logged_unknown_pen_fmt;
-+	bool wdt_fe_recovery;
-+	u8 wdt_frames;
-+	unsigned long irq_enable_jiffies;
-+	atomic_t recovery_state;
++	bool cascade;
++	bool dma_setup;
++	bool pen_mode;
++	u8 rotation;
++	u8 palm_mode;
++	u8 stylus_state;	/* last firmware stylus state, 0xff: none yet */
++	int pen_battery;
++	u16 pen_sensitivity;		/* pressure percentage: 25..400 (100 = 1x) */
++	u8 recovery_frames;
++	u8 recovery_attempts;
++	u8 gesture_recoveries;		/* firmware reloads since 0x13 */
++	u8 io_failures;
++	u8 startup_attempts;
++	unsigned int recoveries;
++	u8 *tx;
++	u8 *rx;
++	size_t tx_size;
 +};
 +
-+static int nvt_download_and_verify_firmware(struct nvt_nt36523n *nvt,
-+					    const struct firmware *fw,
-+					    const struct nvt_fw_layout *layout);
-+
-+static int nvt_fw_parse_partition(const struct firmware *fw,
-+				  struct nvt_fw_partition *partition,
-+				  size_t pos, bool ilm_dlm)
++static int nvt_setup_transfer_buffers(struct nvt_ts *ts)
 +{
-+	u64 end;
-+	u64 sram_end;
++	struct device *dev = &ts->spi->dev;
++	size_t size;
 +
-+	if (pos > fw->size || fw->size - pos < NVT_FW_INFO_SIZE)
++	size = max_t(size_t, NVT_FIRMWARE_BURST_SIZE + 1, NVT_TRANSFER_SIZE + 2);
++	if (spi_max_transfer_size(ts->spi) < size ||
++	    spi_max_message_size(ts->spi) < size)
++		return dev_err_probe(dev, -EINVAL, "SPI cannot preserve the firmware burst\n");
++
++	ts->tx = devm_kmalloc(dev, size, GFP_KERNEL);
++	if (!ts->tx)
++		return -ENOMEM;
++	ts->rx = devm_kmalloc(dev, NVT_TRANSFER_SIZE + 2, GFP_KERNEL);
++	if (!ts->rx)
++		return -ENOMEM;
++	ts->tx_size = size;
++
++	return 0;
++}
++
++static int nvt_transfer(struct nvt_ts *ts, size_t length, bool receive)
++{
++	struct spi_transfer transfer = {
++		.tx_buf = ts->tx,
++		.rx_buf = receive ? ts->rx : NULL,
++		.len = length,
++	};
++
++	return spi_sync_transfer(ts->spi, &transfer, 1);
++}
++
++static int nvt_set_page(struct nvt_ts *ts, u32 address)
++{
++	ts->tx[0] = 0xff;
++	ts->tx[1] = address >> 15;
++	ts->tx[2] = address >> 7;
++	return nvt_transfer(ts, 3, false);
++}
++
++static int nvt_read(struct nvt_ts *ts, u32 address, void *data, size_t length)
++{
++	int error;
++
++	if (!length || length > NVT_TRANSFER_SIZE)
 +		return -EINVAL;
 +
-+	if (ilm_dlm) {
-+		partition->bin_addr = get_unaligned_le32(&fw->data[pos]);
-+		partition->sram_addr = get_unaligned_le32(&fw->data[pos + 4]);
-+		partition->size = get_unaligned_le32(&fw->data[pos + 8]);
-+		partition->crc = get_unaligned_le32(&fw->data[0x18 +
-+							   pos / 12 * 4]);
++	error = nvt_set_page(ts, address);
++	if (error)
++		return error;
++
++	memset(ts->tx, 0, length + 2);
++	ts->tx[0] = address & 0x7f;
++	error = nvt_transfer(ts, length + 2, true);
++	if (!error)
++		memcpy(data, ts->rx + 2, length);
++
++	return error;
++}
++
++static int nvt_write(struct nvt_ts *ts, u32 address, const void *data,
++		     size_t length)
++{
++	int error;
++
++	if (!length || length > NVT_FIRMWARE_BURST_SIZE || length + 1 > ts->tx_size)
++		return -EINVAL;
++
++	error = nvt_set_page(ts, address);
++	if (error)
++		return error;
++
++	ts->tx[0] = (address & 0x7f) | 0x80;
++	memcpy(ts->tx + 1, data, length);
++	return nvt_transfer(ts, length + 1, false);
++}
++
++static int nvt_write_value(struct nvt_ts *ts, u32 address, u32 value,
++			   size_t length)
++{
++	__le32 bytes = cpu_to_le32(value);
++
++	return nvt_write(ts, address, &bytes, length);
++}
++
++static int nvt_parse_partition(struct nvt_ts *ts, struct nvt_partition *part,
++			       size_t offset, bool executable)
++{
++	const struct firmware *fw = ts->firmware;
++	const u8 *header;
++	size_t length;
++
++	if (offset > fw->size || fw->size - offset < 16)
++		return -EINVAL;
++
++	header = fw->data + offset;
++	if (executable) {
++		part->offset = get_unaligned_le32(header);
++		part->address = get_unaligned_le32(header + 4);
++		part->size = get_unaligned_le32(header + 8);
++		part->crc = get_unaligned_le32(fw->data + 0x18 + (offset / 12) * 4);
 +	} else {
-+		partition->sram_addr = get_unaligned_le32(&fw->data[pos]);
-+		partition->size = get_unaligned_le32(&fw->data[pos + 4]);
-+		partition->bin_addr = get_unaligned_le32(&fw->data[pos + 8]);
-+		partition->crc = get_unaligned_le32(&fw->data[pos + 12]);
++		part->address = get_unaligned_le32(header);
++		part->size = get_unaligned_le32(header + 4);
++		part->offset = get_unaligned_le32(header + 8);
++		part->crc = get_unaligned_le32(header + 12);
 +	}
 +
-+	/* A zero encoded size denotes a reserved partition in this format. */
-+	if (!partition->size)
-+		return 0;
++	if (!part->size)
++		return executable ? -EINVAL : 0;
 +
-+	end = (u64)partition->bin_addr + partition->size + 1;
-+	sram_end = (u64)partition->sram_addr + partition->size + 1;
-+	if (end > fw->size || sram_end > BIT(23))
++	if (part->size >= NVT_SRAM_SIZE || part->address >= NVT_SRAM_SIZE)
++		return -EINVAL;
++	length = part->size + 1;
++	if (part->address > NVT_SRAM_SIZE - length ||
++	    part->offset > fw->size || length > fw->size - part->offset)
 +		return -EINVAL;
 +
 +	return 0;
 +}
 +
-+static int nvt_parse_firmware(const struct firmware *fw,
-+			      struct nvt_fw_layout *layout)
++static int nvt_parse_firmware(struct nvt_ts *ts)
 +{
-+	u32 header_limit;
-+	u32 info_sections;
-+	u32 overlay_sections;
-+	u32 i;
-+	size_t pos;
-+	bool found_cascade_header = false;
++	const struct firmware *fw = ts->firmware;
++	unsigned int header_size, info_end, overlays, num, i;
++	size_t used_size;
++	int error;
 +
-+	if (fw->size < SZ_4K || fw->size % SZ_4K ||
-+	    memcmp(&fw->data[fw->size - NVT_FW_END_FLAG_LEN], "NVT",
-+		   NVT_FW_END_FLAG_LEN))
++	if (fw->size < NVT_FW_SECTOR_SIZE)
 +		return -EINVAL;
 +
-+	layout->size = fw->size;
-+	layout->version = fw->data[fw->size - SZ_4K];
-+	if ((u8)(layout->version + fw->data[fw->size - SZ_4K + 1]) != 0xff)
++	used_size = round_down(fw->size, NVT_FW_SECTOR_SIZE);
++	while (used_size) {
++		const u8 *marker = fw->data + used_size - 3;
++
++		if (!memcmp(marker, "NVT", 3) || !memcmp(marker, "MOD", 3))
++			break;
++		used_size -= NVT_FW_SECTOR_SIZE;
++	}
++	if (!used_size ||
++	    fw->data[used_size - NVT_FW_SECTOR_SIZE] +
++	    fw->data[used_size - NVT_FW_SECTOR_SIZE + 1] != 0xff)
 +		return -EINVAL;
 +
-+	layout->header_size = get_unaligned_le32(fw->data);
-+	layout->cascade = !!(fw->data[0x20] & BIT(1));
-+	if (layout->header_size < NVT_FW_HEADER_MIN ||
-+	    layout->header_size > fw->size ||
-+	    layout->header_size % NVT_FW_INFO_SIZE)
++	header_size = get_unaligned_le32(fw->data);
++	ts->cascade = fw->data[0x20] & BIT(1);
++	ts->dma_setup = ts->cascade && (fw->data[0x29] & BIT(0));
++	info_end = ts->cascade ? header_size / 2 : header_size;
++	if (header_size > used_size || info_end < 0x30 ||
++	    (info_end - 0x30) % 16 || (ts->cascade && header_size % 32))
 +		return -EINVAL;
 +
-+	header_limit = layout->cascade ? layout->header_size / 2 :
-+					 layout->header_size;
-+	if (header_limit < NVT_FW_HEADER_MIN ||
-+	    header_limit % NVT_FW_INFO_SIZE)
++	overlays = fw->data[0x28] & BIT(4) ? fw->data[0x28] & 0xf : 0;
++	num = 2 + (info_end - 0x30) / 16 + ts->cascade + overlays;
++	if (num > NVT_MAX_PARTITIONS)
 +		return -EINVAL;
 +
-+	info_sections = (header_limit - NVT_FW_HEADER_MIN) /
-+			NVT_FW_INFO_SIZE + layout->cascade;
-+	overlay_sections = fw->data[0x28] & BIT(4) ? fw->data[0x28] & 0xf : 0;
-+	if (2 + info_sections + overlay_sections > NVT_FW_MAX_PARTITIONS)
-+		return -E2BIG;
-+
-+	layout->num_partitions = 2 + info_sections + overlay_sections;
-+	layout->partitions = kcalloc(layout->num_partitions,
-+				     sizeof(*layout->partitions), GFP_KERNEL);
-+	if (!layout->partitions)
++	ts->partitions = devm_kcalloc(&ts->spi->dev, num,
++				      sizeof(*ts->partitions), GFP_KERNEL);
++	if (!ts->partitions)
 +		return -ENOMEM;
-+
-+	for (i = 0; i < layout->num_partitions; i++) {
-+		if (i < 2) {
-+			pos = i * 12;
-+			if (nvt_fw_parse_partition(fw, &layout->partitions[i],
-+						   pos, true))
-+				goto invalid;
-+		} else if (i < 2 + info_sections) {
-+			if (found_cascade_header && layout->cascade)
-+				pos = layout->header_size - NVT_FW_INFO_SIZE;
-+			else
-+				pos = NVT_FW_HEADER_MIN +
-+				      NVT_FW_INFO_SIZE * (i - 2);
-+
-+			if (nvt_fw_parse_partition(fw, &layout->partitions[i],
-+						   pos, false))
-+				goto invalid;
-+
-+			if (!found_cascade_header &&
-+			    layout->partitions[i].bin_addr < layout->header_size &&
-+			    layout->partitions[i].size) {
-+				if (layout->cascade &&
-+				    i != 2 + info_sections - 2)
-+					goto invalid;
-+				found_cascade_header = true;
-+			}
-+		} else {
-+			pos = layout->partitions[1].bin_addr +
-+			      NVT_FW_INFO_SIZE * (i - 2 - info_sections);
-+			if (nvt_fw_parse_partition(fw, &layout->partitions[i],
-+						   pos, false))
-+				goto invalid;
-+		}
-+
-+		if (layout->partitions[i].size)
-+			layout->num_nonempty++;
-+	}
-+	if (layout->cascade && !found_cascade_header)
-+		goto invalid;
-+	if (layout->size != 192 * SZ_1K || layout->version != 0x1d ||
-+	    layout->header_size != 0x200 || !layout->cascade ||
-+	    layout->num_partitions != 16 || layout->num_nonempty != 4 ||
-+	    layout->partitions[0].bin_addr != 0x200 ||
-+	    layout->partitions[0].sram_addr != 0 ||
-+	    layout->partitions[0].size != 0x17f3f ||
-+	    layout->partitions[0].crc != 0x4c0ce2ae ||
-+	    layout->partitions[1].bin_addr != 0x21400 ||
-+	    layout->partitions[1].sram_addr != 0x1f400 ||
-+	    layout->partitions[1].size != 0xcb67 ||
-+	    layout->partitions[1].crc != 0xd6850337 ||
-+	    layout->partitions[14].bin_addr != 0 ||
-+	    layout->partitions[14].sram_addr != 0x2bf68 ||
-+	    layout->partitions[14].size != 0xff ||
-+	    layout->partitions[14].crc != 0x417eeaa6 ||
-+	    layout->partitions[15].bin_addr != 0x100 ||
-+	    layout->partitions[15].sram_addr != 0x2c068 ||
-+	    layout->partitions[15].size != 0xff ||
-+	    layout->partitions[15].crc != 0xecb27187)
-+		goto invalid;
-+
-+	return 0;
-+
-+invalid:
-+	kfree(layout->partitions);
-+	layout->partitions = NULL;
-+	return -EINVAL;
-+}
-+
-+static int nvt_test_firmware_download(struct nvt_nt36523n *nvt)
-+{
-+	const struct firmware *fw;
-+	struct nvt_fw_layout layout = { };
-+	struct device *dev = &nvt->spi->dev;
-+	int error;
-+
-+	error = request_firmware(&fw, nvt->firmware_name, dev);
-+	if (error)
-+		return dev_err_probe(dev, error, "failed to load %s\n",
-+				     nvt->firmware_name);
-+
-+	error = nvt_parse_firmware(fw, &layout);
-+	if (error)
-+		dev_err(dev, "invalid firmware %s: %d\n", nvt->firmware_name,
-+			error);
-+	else
-+		dev_info(dev,
-+			 "validated firmware %s: %zu bytes, version %#02x, %u/%u nonempty partitions, cascade=%u\n",
-+			 nvt->firmware_name, layout.size, layout.version,
-+			 layout.num_nonempty, layout.num_partitions, layout.cascade);
-+	if (!error) {
-+		error = nvt_download_and_verify_firmware(nvt, fw, &layout);
-+		if (error)
-+			dev_err(dev, "firmware download verification failed: %d\n",
-+				error);
-+	}
-+
-+	kfree(layout.partitions);
-+	release_firmware(fw);
-+
-+	return error;
-+}
-+
-+static int nvt_spi_write(struct nvt_nt36523n *nvt, u8 reg,
-+			 const u8 *data, size_t len)
-+{
-+	if (len + 1 > NVT_XFER_MAX)
-+		return -EINVAL;
-+
-+	nvt->tx_buf[0] = reg | BIT(7);
-+	memcpy(&nvt->tx_buf[1], data, len);
-+
-+	return spi_write(nvt->spi, nvt->tx_buf, len + 1);
-+}
-+
-+static int nvt_spi_read(struct nvt_nt36523n *nvt, u8 reg, u8 *data,
-+			size_t len)
-+{
-+	struct spi_transfer xfer = { };
-+	int error;
-+
-+	if (len + 2 > NVT_XFER_MAX)
-+		return -EINVAL;
-+
-+	memset(nvt->tx_buf, 0, len + 2);
-+	memset(nvt->rx_buf, 0, len + 2);
-+	nvt->tx_buf[0] = reg & GENMASK(6, 0);
-+	xfer.tx_buf = nvt->tx_buf;
-+	xfer.rx_buf = nvt->rx_buf;
-+	xfer.len = len + 2;
-+
-+	error = spi_sync_transfer(nvt->spi, &xfer, 1);
-+	if (error)
-+		return error;
-+
-+	memcpy(data, &nvt->rx_buf[2], len);
-+
-+	return 0;
-+}
-+
-+static int nvt_set_page(struct nvt_nt36523n *nvt, u32 addr)
-+{
-+	u8 page[] = { addr >> 15, addr >> 7 };
-+
-+	return nvt_spi_write(nvt, 0x7f, page, sizeof(page));
-+}
-+
-+static int nvt_write_addr(struct nvt_nt36523n *nvt, u32 addr, u8 value)
-+{
-+	int error;
-+
-+	error = nvt_set_page(nvt, addr);
-+	if (error)
-+		return error;
-+
-+	return nvt_spi_write(nvt, addr & GENMASK(6, 0), &value, 1);
-+}
-+
-+static int nvt_read_trim_id(struct nvt_nt36523n *nvt, u8 *id)
-+{
-+	int error;
-+
-+	error = nvt_write_addr(nvt, NVT_SWRST_SIF_ADDR, 0x69);
-+	if (error)
-+		return error;
-+
-+	usleep_range(5000, 6000);
-+
-+	error = nvt_set_page(nvt, NVT_CHIP_VER_TRIM_ADDR);
-+	if (error)
-+		return error;
-+
-+	return nvt_spi_read(nvt, NVT_CHIP_VER_TRIM_ADDR & GENMASK(6, 0),
-+			    id, NVT_ID_LEN);
-+}
-+
-+static int nvt_write_data(struct nvt_nt36523n *nvt, u32 addr,
-+			  const u8 *data, size_t len)
-+{
-+	int error;
-+
-+	error = nvt_set_page(nvt, addr);
-+	if (error)
-+		return error;
-+
-+	return nvt_spi_write(nvt, addr & GENMASK(6, 0), data, len);
-+}
-+
-+static int nvt_read_data(struct nvt_nt36523n *nvt, u32 addr, u8 *data,
-+			 size_t len)
-+{
-+	int error;
-+
-+	error = nvt_set_page(nvt, addr);
-+	if (error)
-+		return error;
-+
-+	return nvt_spi_read(nvt, addr & GENMASK(6, 0), data, len);
-+}
-+
-+static int nvt_set_crc_bank(struct nvt_nt36523n *nvt, u32 dest_addr,
-+			    u32 length_addr, u32 crc_addr,
-+			    const struct nvt_fw_partition *partition)
-+{
-+	u8 value[4];
-+	int error;
-+
-+	value[0] = partition->sram_addr;
-+	value[1] = partition->sram_addr >> 8;
-+	value[2] = partition->sram_addr >> 16;
-+	error = nvt_write_data(nvt, dest_addr, value, 3);
-+	if (error)
-+		return error;
-+
-+	value[0] = partition->size;
-+	value[1] = partition->size >> 8;
-+	value[2] = partition->size >> 16;
-+	error = nvt_write_data(nvt, length_addr, value, 3);
-+	if (error)
-+		return error;
-+
-+	put_unaligned_le32(partition->crc, value);
-+	return nvt_write_data(nvt, crc_addr, value, sizeof(value));
-+}
-+
-+static int nvt_prepare_crc(struct nvt_nt36523n *nvt,
-+			   const struct nvt_fw_layout *layout)
-+{
-+	int error;
-+
-+	error = nvt_set_crc_bank(nvt, NVT_ILM_DEST_ADDR,
-+				 NVT_ILM_LENGTH_ADDR, NVT_G_ILM_CRC_ADDR,
-+				 &layout->partitions[0]);
-+	if (error)
-+		return error;
-+
-+	return nvt_set_crc_bank(nvt, NVT_DLM_DEST_ADDR,
-+				NVT_DLM_LENGTH_ADDR, NVT_G_DLM_CRC_ADDR,
-+				&layout->partitions[1]);
-+}
-+
-+static int nvt_setup_cascade_dma(struct nvt_nt36523n *nvt,
-+				 const struct nvt_fw_layout *layout,
-+				 const struct firmware *fw)
-+{
-+	u8 zeros[32] = { };
-+	u8 value[] = { 0x35, 0x32, 0xaa, 0x00 };
-+	int error;
-+
-+	if (!(fw->data[0x29] & BIT(0)))
-+		return 0;
-+
-+	error = nvt_write_data(nvt, layout->partitions[1].sram_addr,
-+			       zeros, sizeof(zeros));
-+	if (error)
-+		return error;
-+
-+	return nvt_write_data(nvt, NVT_SPI_DMA_SETUP_ADDR, value,
-+			      sizeof(value));
-+}
-+
-+static int nvt_write_firmware(struct nvt_nt36523n *nvt,
-+			      const struct firmware *fw,
-+			      const struct nvt_fw_layout *layout)
-+{
-+	struct spi_device *spi = nvt->spi;
-+	size_t max_transfer = min(spi_max_transfer_size(spi),
-+				  spi_max_message_size(spi));
-+	size_t max_payload;
-+	u8 *buf;
-+	u32 i;
-+	int error = 0;
-+
-+	if (max_transfer <= 1)
-+		return -EOPNOTSUPP;
-+
-+	max_payload = min_t(size_t, NVT_FW_TRANSFER_MAX, max_transfer - 1);
-+	buf = kmalloc(max_payload + 1, GFP_KERNEL);
-+	if (!buf)
-+		return -ENOMEM;
-+
-+	for (i = 0; i < layout->num_partitions; i++) {
-+		const struct nvt_fw_partition *partition = &layout->partitions[i];
-+		size_t remaining;
-+		u32 bin_addr;
-+		u32 sram_addr;
-+
-+		if (!partition->size)
-+			continue;
-+
-+		remaining = partition->size + 1;
-+		bin_addr = partition->bin_addr;
-+		sram_addr = partition->sram_addr;
-+		while (remaining) {
-+			size_t len = min(remaining, max_payload);
-+
-+			error = nvt_set_page(nvt, sram_addr);
-+			if (error)
-+				goto out_free;
-+
-+			buf[0] = (sram_addr & GENMASK(6, 0)) | BIT(7);
-+			memcpy(&buf[1], &fw->data[bin_addr], len);
-+			error = spi_write(spi, buf, len + 1);
-+			if (error)
-+				goto out_free;
-+
-+			remaining -= len;
-+			bin_addr += len;
-+			sram_addr += len;
-+		}
-+	}
-+
-+out_free:
-+	kfree(buf);
-+	return error;
-+}
-+
-+static int nvt_poll_dma_copy(struct nvt_nt36523n *nvt)
-+{
-+	u8 value;
-+	int error;
-+	int retry;
-+
-+	for (retry = 0; retry < 200; retry++) {
-+		error = nvt_read_data(nvt, NVT_SPI_DMA_TX_INFO_ADDR, &value, 1);
-+		if (error)
-+			return error;
-+		if (!value)
-+			return 0;
-+		usleep_range(1000, 1100);
-+	}
-+
-+	return -ETIMEDOUT;
-+}
-+
-+static int nvt_prepare_firmware_boot(struct nvt_nt36523n *nvt)
-+{
-+	u8 clear[6] = { };
-+	u8 command[] = { 0xae, 0x00 };
-+	int error;
-+
-+	error = nvt_write_data(nvt, NVT_EVENT_BUF_ADDR +
-+			       NVT_EVENT_RESET_COMPLETE, clear, sizeof(clear));
-+	if (error)
-+		return error;
-+
-+	return nvt_write_data(nvt, NVT_EVENT_BUF_ADDR + NVT_EVENT_HOST_CMD,
-+			      command, sizeof(command));
-+}
-+
-+static int nvt_poll_reset_complete(struct nvt_nt36523n *nvt)
-+{
-+	u8 state[5];
-+	int error;
-+	int retry;
-+
-+	for (retry = 0; retry <= 10; retry++) {
-+		error = nvt_read_data(nvt, NVT_EVENT_BUF_ADDR +
-+				      NVT_EVENT_RESET_COMPLETE,
-+				      state, sizeof(state));
-+		if (error)
-+			return error;
-+		if (state[0] >= 0xa0 && state[0] <= 0xaf)
-+			return 0;
-+		usleep_range(10000, 11000);
-+	}
-+
-+	return -ETIMEDOUT;
-+}
-+
-+static int nvt_verify_boot_crc(struct nvt_nt36523n *nvt,
-+			       const struct nvt_fw_layout *layout)
-+{
-+	const struct nvt_fw_partition *cascade_header =
-+		&layout->partitions[layout->num_partitions - 1];
-+	u8 value[4];
-+	u32 bld_dest;
-+	u32 bld_len;
-+	u32 crc;
-+	u32 expected_bld_len = cascade_header->size - sizeof(cascade_header->crc);
-+	int error;
-+
-+	error = nvt_read_data(nvt, NVT_BLD_CRC_STATUS_ADDR, value, 1);
-+	if (error)
-+		return error;
-+	if ((value[0] & GENMASK(2, 0)) != BIT(2)) {
-+		dev_err(&nvt->spi->dev, "boot CRC status is 0x%02x\n", value[0]);
-+		return -EBADMSG;
-+	}
-+
-+	error = nvt_read_data(nvt, NVT_DMA_CRC_STATUS_ADDR, value, 1);
-+	if (error)
-+		return error;
-+	if ((value[0] & GENMASK(1, 0)) != BIT(1)) {
-+		dev_err(&nvt->spi->dev, "DMA CRC status is 0x%02x\n", value[0]);
-+		return -EBADMSG;
-+	}
-+
-+	error = nvt_read_data(nvt, NVT_G_ILM_CRC_ADDR, value, sizeof(value));
-+	if (error)
-+		return error;
-+	crc = get_unaligned_le32(value);
-+	if (crc != layout->partitions[0].crc) {
-+		dev_err(&nvt->spi->dev,
-+			"ILM golden CRC is 0x%08x, expected 0x%08x\n", crc,
-+			layout->partitions[0].crc);
-+		return -EBADMSG;
-+	}
-+
-+	error = nvt_read_data(nvt, NVT_R_ILM_CRC_ADDR, value, sizeof(value));
-+	if (error)
-+		return error;
-+	crc = get_unaligned_le32(value);
-+	if (crc != layout->partitions[0].crc) {
-+		dev_err(&nvt->spi->dev,
-+			"ILM result CRC is 0x%08x, expected 0x%08x\n", crc,
-+			layout->partitions[0].crc);
-+		return -EBADMSG;
-+	}
-+
-+	error = nvt_read_data(nvt, NVT_G_DLM_CRC_ADDR, value, sizeof(value));
-+	if (error)
-+		return error;
-+	crc = get_unaligned_le32(value);
-+	if (crc != cascade_header->crc) {
-+		dev_err(&nvt->spi->dev,
-+			"cascade golden CRC is 0x%08x, expected 0x%08x\n",
-+			crc, cascade_header->crc);
-+		return -EBADMSG;
-+	}
-+
-+	error = nvt_read_data(nvt, NVT_R_DLM_CRC_ADDR, value, sizeof(value));
-+	if (error)
-+		return error;
-+	crc = get_unaligned_le32(value);
-+	if (crc != cascade_header->crc) {
-+		dev_err(&nvt->spi->dev,
-+			"cascade result CRC is 0x%08x, expected 0x%08x\n",
-+			crc, cascade_header->crc);
-+		return -EBADMSG;
-+	}
-+
-+	error = nvt_read_data(nvt, NVT_BLD_DEST_ADDR, value, 3);
-+	if (error)
-+		return error;
-+	bld_dest = value[0] | value[1] << 8 | value[2] << 16;
-+	error = nvt_read_data(nvt, NVT_BLD_LENGTH_ADDR, value, 3);
-+	if (error)
-+		return error;
-+	bld_len = value[0] | value[1] << 8 | value[2] << 16;
-+	if (bld_dest != cascade_header->sram_addr ||
-+	    bld_len != expected_bld_len) {
-+		dev_err(&nvt->spi->dev,
-+			"cascade BLD range is 0x%06x/0x%06x, expected 0x%06x/0x%06x\n",
-+			bld_dest, bld_len, cascade_header->sram_addr,
-+			expected_bld_len);
-+		return -EBADMSG;
-+	}
-+
-+	return 0;
-+}
-+
-+static int nvt_read_u24(struct nvt_nt36523n *nvt, u32 addr, u32 *value)
-+{
-+	u8 data[3];
-+	int error;
-+
-+	error = nvt_read_data(nvt, addr, data, sizeof(data));
-+	if (!error)
-+		*value = data[0] | data[1] << 8 | data[2] << 16;
-+
-+	return error;
-+}
-+
-+static int nvt_read_u32(struct nvt_nt36523n *nvt, u32 addr, u32 *value)
-+{
-+	u8 data[4];
-+	int error;
-+
-+	error = nvt_read_data(nvt, addr, data, sizeof(data));
-+	if (!error)
-+		*value = get_unaligned_le32(data);
-+
-+	return error;
-+}
-+
-+static void nvt_log_crc_snapshot(struct nvt_nt36523n *nvt, const char *stage)
-+{
-+	struct nvt_snapshot_reg {
-+		u32 addr;
-+		u32 *value;
-+		u8 size;
-+	};
-+	struct device *dev = &nvt->spi->dev;
-+	u32 g_ilm, g_dlm, r_ilm, r_dlm;
-+	u32 ilm_dest, dlm_dest, bld_dest;
-+	u32 ilm_len, dlm_len, bld_len;
-+	struct nvt_snapshot_reg registers[] = {
-+		{ NVT_G_ILM_CRC_ADDR, &g_ilm, 4 },
-+		{ NVT_G_DLM_CRC_ADDR, &g_dlm, 4 },
-+		{ NVT_R_ILM_CRC_ADDR, &r_ilm, 4 },
-+		{ NVT_R_DLM_CRC_ADDR, &r_dlm, 4 },
-+		{ NVT_ILM_DEST_ADDR, &ilm_dest, 3 },
-+		{ NVT_DLM_DEST_ADDR, &dlm_dest, 3 },
-+		{ NVT_BLD_DEST_ADDR, &bld_dest, 3 },
-+		{ NVT_ILM_LENGTH_ADDR, &ilm_len, 3 },
-+		{ NVT_DLM_LENGTH_ADDR, &dlm_len, 3 },
-+		{ NVT_BLD_LENGTH_ADDR, &bld_len, 3 },
-+	};
-+	u8 reset_state[5];
-+	u8 boot_status;
-+	u8 dma_status;
-+	int error;
-+	int i;
-+
-+	for (i = 0; i < ARRAY_SIZE(registers); i++) {
-+		if (registers[i].size == 3)
-+			error = nvt_read_u24(nvt, registers[i].addr,
-+					     registers[i].value);
++	ts->num_partitions = num;
++
++	for (i = 0; i < num; i++) {
++		size_t offset;
++		unsigned int overlay_start = num - overlays;
++
++		if (i < 2)
++			offset = i * 12;
++		else if (i >= overlay_start)
++			offset = ts->partitions[1].offset +
++				 (size_t)(i - overlay_start) * 16;
++		else if (ts->cascade && i == overlay_start - 1)
++			offset = header_size - 16;
 +		else
-+			error = nvt_read_u32(nvt, registers[i].addr,
-+					     registers[i].value);
++			offset = 0x30 + (i - 2) * 16;
++
++		error = nvt_parse_partition(ts, &ts->partitions[i], offset, i < 2);
 +		if (error)
-+			goto read_failed;
++			return error;
 +	}
 +
-+	error = nvt_read_data(nvt, NVT_BLD_CRC_STATUS_ADDR, &boot_status, 1);
-+	if (error)
-+		goto read_failed;
-+	error = nvt_read_data(nvt, NVT_DMA_CRC_STATUS_ADDR, &dma_status, 1);
-+	if (error)
-+		goto read_failed;
-+	error = nvt_read_data(nvt, NVT_EVENT_BUF_ADDR + NVT_EVENT_RESET_COMPLETE,
-+			      reset_state, sizeof(reset_state));
-+	if (error)
-+		goto read_failed;
-+
-+	dev_info(dev,
-+		 "%s CRC snapshot: G=%08x/%08x R=%08x/%08x dest=%06x/%06x/%06x len=%06x/%06x/%06x status=%02x/%02x reset=%*ph\n",
-+		 stage, g_ilm, g_dlm, r_ilm, r_dlm, ilm_dest, dlm_dest,
-+		 bld_dest, ilm_len, dlm_len, bld_len, boot_status, dma_status,
-+		 (int)sizeof(reset_state), reset_state);
-+	return;
-+
-+read_failed:
-+	dev_warn(dev, "%s CRC snapshot failed: %d\n", stage, error);
++	return 0;
 +}
 +
-+static int nvt_verify_fw_info(struct nvt_nt36523n *nvt,
-+			      const struct nvt_fw_layout *layout)
++static int nvt_bootloader_reset(struct nvt_ts *ts)
 +{
-+	u8 info[38];
-+	u16 pid;
-+	u16 width;
-+	u16 height;
 +	int error;
 +
-+	error = nvt_read_data(nvt, NVT_EVENT_BUF_ADDR + NVT_EVENT_FWINFO,
-+			      info, sizeof(info));
++	error = nvt_write_value(ts, NVT_SW_RESET, 0x69, 1);
 +	if (error)
 +		return error;
++	usleep_range(5000, 6000);
++	return 0;
++}
 +
-+	pid = get_unaligned_le16(&info[34]);
-+	width = get_unaligned_be16(&info[4]);
-+	height = get_unaligned_be16(&info[6]);
-+	if ((u8)(info[0] + info[1]) != 0xff ||
-+	    info[0] != layout->version || pid != NVT_PID_TB320FC ||
-+	    width != NVT_TOUCH_MAX_X || height != NVT_TOUCH_MAX_Y) {
-+		dev_err(&nvt->spi->dev,
-+			"unexpected firmware info: version 0x%02x/0x%02x, PID 0x%04x, %ux%u\n",
-+			info[0], info[1], pid, width, height);
++static int nvt_identify(struct nvt_ts *ts)
++{
++	u8 trim[6];
++	int error;
++
++	error = nvt_read(ts, NVT_TRIM, trim, sizeof(trim));
++	if (error)
++		return error;
++	if (trim[0] != 0x17 || trim[3] != 0x23 ||
++	    trim[4] != 0x65 || trim[5] != 0x03) {
++		dev_err(&ts->spi->dev, "Unexpected controller ID: %*ph\n",
++			(int)sizeof(trim), trim);
 +		return -ENODEV;
 +	}
-+
-+	dev_info(&nvt->spi->dev,
-+		 "firmware running: version 0x%02x, PID 0x%04x, %ux%u\n",
-+		 info[0], pid, width, height);
-+
 +	return 0;
 +}
 +
-+static int nvt_set_pen_state(struct nvt_nt36523n *nvt, bool enable)
++/* The firmware clears the host command byte once it has taken the command. */
++static int nvt_host_command(struct nvt_ts *ts, const u8 *command, size_t len)
 +{
-+	u8 command[] = {
-+		NVT_HOST_CMD_PEN_STATE,
-+		enable ? NVT_PEN_STATE_ENABLE : NVT_PEN_STATE_DISABLE,
-+	};
-+	u8 ack = 0;
-+	int error;
-+	int retry;
++	u8 status;
++	int i, error;
 +
-+	for (retry = 0; retry < 5; retry++) {
-+		error = nvt_write_data(nvt, NVT_EVENT_BUF_ADDR +
-+				       NVT_EVENT_HOST_CMD, command,
-+				       sizeof(command));
++	for (i = 0; i < 5; i++) {
++		error = nvt_write(ts, NVT_HOST_CMD, command, len);
 +		if (error)
 +			return error;
-+
 +		msleep(20);
-+		error = nvt_read_data(nvt, NVT_EVENT_BUF_ADDR +
-+				      NVT_EVENT_HOST_CMD, &ack, 1);
-+		if (error)
++		error = nvt_read(ts, NVT_HOST_CMD, &status, 1);
++		if (error || !status)
 +			return error;
-+		if (!ack) {
-+			dev_info(&nvt->spi->dev,
-+				 "active pen %s (0x7b 0x%02x) acknowledged after %d attempt(s)\n",
-+				 enable ? "enabled" : "disabled", command[1],
-+				 retry + 1);
-+			return 0;
-+		}
 +	}
-+
-+	dev_err(&nvt->spi->dev,
-+		"pen state command (0x7b 0x%02x) was not acknowledged: 0x%02x\n",
-+		command[1], ack);
 +	return -ETIMEDOUT;
 +}
 +
-+static int nvt_firmware_step_error(struct nvt_nt36523n *nvt, int error,
-+				   const char *step)
++static int nvt_configure_pen(struct nvt_ts *ts)
 +{
-+	return dev_err_probe(&nvt->spi->dev, error,
-+			     "firmware %s failed\n", step);
++	u8 command[] = { 0x7b, ts->pen_mode };
++
++	return nvt_host_command(ts, command, sizeof(command));
 +}
 +
-+static int nvt_download_and_verify_firmware(struct nvt_nt36523n *nvt,
-+					    const struct firmware *fw,
-+					    const struct nvt_fw_layout *layout)
++/*
++ * The edge and palm rejection zones follow the display orientation, one host
++ * command per quarter turn (the vendor kernel's "edge reject"). The firmware
++ * starts out in the 0 degree layout after every download.
++ */
++static int nvt_configure_rotation(struct nvt_ts *ts)
 +{
-+	u8 value = 0x69;
++	static const u8 commands[] = { 0xba, 0xbc, 0xbd, 0xbb };
++
++	return nvt_host_command(ts, &commands[ts->rotation], 1);
++}
++
++/*
++ * Palm rejection strength, the vendor kernel's "game mode": normal, enhanced
++ * (stock Android uses it while a pen app is drawing) or off (games). The
++ * firmware starts out in normal mode after every download.
++ */
++enum { NVT_PALM_NORMAL, NVT_PALM_ENHANCE, NVT_PALM_OFF };
++static const char * const nvt_palm_modes[] = {
++	[NVT_PALM_NORMAL] = "normal",
++	[NVT_PALM_ENHANCE] = "enhance",
++	[NVT_PALM_OFF] = "off",
++};
++
++static int nvt_configure_palm(struct nvt_ts *ts)
++{
++	static const u8 levels[] = {
++		[NVT_PALM_NORMAL] = 0x00,
++		[NVT_PALM_ENHANCE] = 0x02,
++		[NVT_PALM_OFF] = 0x01,
++	};
++	u8 command[] = { 0x79, levels[ts->palm_mode] };
++
++	return nvt_host_command(ts, command, sizeof(command));
++}
++
++static int nvt_download_firmware(struct nvt_ts *ts)
++{
++	static const u32 destinations[] = { 0x3f128, 0x3f12c };
++	static const u32 lengths[] = { 0x3f118, 0x3f130 };
++	static const u32 golden[] = { 0x3f100, 0x3f104 };
++	static const u8 dma[] = { 0x35, 0x32, 0xaa, 0x00 };
++	static const u8 zero[32];
++	static const u8 crc_command[] = { 0xae, 0x00 };
++	u8 state, info[38], copy;
++	unsigned int i, offset, length;
 +	int error;
 +
-+	error = nvt_write_addr(nvt, NVT_SWRST_SIF_ADDR, 0x69);
++	error = nvt_bootloader_reset(ts);
 +	if (error)
-+		return nvt_firmware_step_error(nvt, error, "bootloader reset");
-+	usleep_range(5000, 6000);
-+
-+	error = nvt_prepare_crc(nvt, layout);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "CRC setup");
-+
-+	error = nvt_setup_cascade_dma(nvt, layout, fw);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "cascade DMA setup");
-+
-+	error = nvt_write_data(nvt, NVT_TX_AUTO_COPY_ADDR, &value, 1);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "auto-copy setup");
-+
-+	error = nvt_write_firmware(nvt, fw, layout);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "SRAM transfer");
-+
-+	error = nvt_poll_dma_copy(nvt);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "cascade DMA copy");
-+	nvt_log_crc_snapshot(nvt, "pre-boot");
-+
-+	error = nvt_prepare_firmware_boot(nvt);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error,
-+				       "firmware boot preparation");
-+
-+	error = nvt_write_addr(nvt, NVT_BOOT_READY_ADDR, 1);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "boot-ready signal");
-+	usleep_range(5000, 6000);
-+
-+	error = nvt_poll_reset_complete(nvt);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "reset-state poll");
-+	nvt_log_crc_snapshot(nvt, "post-boot");
-+
-+	error = nvt_verify_boot_crc(nvt, layout);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "CRC verification");
-+
-+	error = nvt_verify_fw_info(nvt, layout);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error,
-+					       "runtime-info verification");
-+
-+	error = nvt_set_pen_state(nvt, nvt->pen_enabled);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error,
-+					       "pen state configuration");
-+
-+	return 0;
-+}
-+
-+static bool nvt_is_nt36523n(const u8 *id)
-+{
-+	return id[0] == 0x17 && id[3] == 0x23 && id[4] == 0x65 &&
-+	       id[5] == 0x03;
-+}
-+
-+static void nvt_nt36523n_release_pen(struct nvt_nt36523n *nvt)
-+{
-+	struct input_dev *pen = nvt->pen_input;
-+
-+	if (!nvt->pen_registered || !nvt->pen_active)
-+		return;
-+
-+	input_report_abs(pen, ABS_PRESSURE, 0);
-+	input_report_abs(pen, ABS_DISTANCE, 0);
-+	input_report_abs(pen, ABS_TILT_X, 0);
-+	input_report_abs(pen, ABS_TILT_Y, 0);
-+	input_report_key(pen, BTN_TOUCH, 0);
-+	input_report_key(pen, BTN_STYLUS, 0);
-+	input_report_key(pen, BTN_STYLUS2, 0);
-+	input_report_key(pen, BTN_TOOL_PEN, 0);
-+	input_sync(pen);
-+	nvt->pen_active = false;
-+}
-+
-+static void nvt_nt36523n_release_contacts(struct nvt_nt36523n *nvt)
-+{
-+	if (nvt->input_registered) {
-+		input_mt_sync_frame(nvt->input);
-+		input_sync(nvt->input);
-+	}
-+
-+	nvt_nt36523n_release_pen(nvt);
-+}
-+
-+static void nvt_nt36523n_report_pen(struct nvt_nt36523n *nvt, const u8 *points)
-+{
-+	struct input_dev *pen = nvt->pen_input;
-+	u8 pen_fmt = points[NVT_PEN_DATA_OFFSET];
-+	u16 pen_x;
-+	u16 pen_y;
-+	u16 pen_pressure;
-+	u16 pen_distance;
-+	s8 tilt_x;
-+	s8 tilt_y;
-+	u8 pen_btn;
-+	bool tip;
-+	bool in_range;
-+
-+	if (pen_fmt == NVT_PEN_FORMAT_ID_LEAVE) {
-+		nvt_nt36523n_release_pen(nvt);
-+		return;
-+	}
-+	if (pen_fmt == NVT_PEN_FORMAT_ID_IDLE || pen_fmt == 0x00)
-+		return;
-+	if (pen_fmt != NVT_PEN_FORMAT_ID_ACTIVE) {
-+		if (!nvt->logged_unknown_pen_fmt) {
-+			dev_dbg(&nvt->spi->dev,
-+				"unexpected pen format id %#02x: %12phN\n",
-+				pen_fmt, &points[NVT_PEN_DATA_OFFSET]);
-+			nvt->logged_unknown_pen_fmt = true;
-+		}
-+		return;
-+	}
-+
-+	pen_x = get_unaligned_be16(&points[NVT_PEN_DATA_OFFSET + 1]);
-+	pen_y = get_unaligned_be16(&points[NVT_PEN_DATA_OFFSET + 3]);
-+	pen_pressure = get_unaligned_be16(&points[NVT_PEN_DATA_OFFSET + 5]);
-+	tilt_x = (s8)points[NVT_PEN_DATA_OFFSET + 7];
-+	tilt_y = (s8)points[NVT_PEN_DATA_OFFSET + 8];
-+	pen_distance = get_unaligned_be16(&points[NVT_PEN_DATA_OFFSET + 9]);
-+	pen_btn = points[NVT_PEN_DATA_OFFSET + 11];
-+
-+	tip = pen_pressure > 0;
-+	in_range = tip || pen_distance > 0;
-+	if (!in_range) {
-+		nvt_nt36523n_release_pen(nvt);
-+		return;
-+	}
-+
-+	if (pen_x > NVT_TOUCH_MAX_X || pen_y > NVT_TOUCH_MAX_Y)
-+		return;
-+
-+	pen_pressure = min_t(u16, pen_pressure, NVT_PEN_MAX_PRESSURE);
-+	tilt_x = clamp_t(s8, tilt_x, NVT_PEN_TILT_MIN, NVT_PEN_TILT_MAX);
-+	tilt_y = clamp_t(s8, tilt_y, NVT_PEN_TILT_MIN, NVT_PEN_TILT_MAX);
-+
-+	input_report_key(pen, BTN_TOOL_PEN, 1);
-+	input_report_key(pen, BTN_TOUCH, tip);
-+	input_report_key(pen, BTN_STYLUS, !!(pen_btn & BIT(0)));
-+	input_report_key(pen, BTN_STYLUS2, !!(pen_btn & BIT(1)));
-+	touchscreen_report_pos(pen, &nvt->pen_prop, pen_x, pen_y, false);
-+	input_report_abs(pen, ABS_PRESSURE, pen_pressure);
-+	input_report_abs(pen, ABS_DISTANCE,
-+			 min_t(u16, pen_distance, NVT_PEN_MAX_DISTANCE));
-+	input_report_abs(pen, ABS_TILT_X, tilt_x);
-+	input_report_abs(pen, ABS_TILT_Y, tilt_y);
-+	input_sync(pen);
-+	nvt->pen_active = true;
-+}
-+
-+static int nvt_nt36523n_read_history(struct nvt_nt36523n *nvt, u32 addr)
-+{
-+	u8 history[64];
-+	int error;
-+
-+	error = nvt_read_data(nvt, addr, history, sizeof(history));
++		return error;
++	error = nvt_identify(ts);
 +	if (error)
 +		return error;
 +
-+	dev_info(&nvt->spi->dev, "firmware history %#06x: %64phN\n",
-+		 addr, history);
++	for (i = 0; i < 2; i++) {
++		struct nvt_partition *part = &ts->partitions[i];
++
++		error = nvt_write_value(ts, destinations[i], part->address, 3);
++		if (error)
++			return error;
++		error = nvt_write_value(ts, lengths[i], part->size, 3);
++		if (error)
++			return error;
++		error = nvt_write_value(ts, golden[i], part->crc, 4);
++		if (error)
++			return error;
++	}
++
++	if (ts->dma_setup) {
++		error = nvt_write(ts, ts->partitions[1].address, zero, sizeof(zero));
++		if (error)
++			return error;
++		error = nvt_write(ts, NVT_DMA_CONTROL, dma, sizeof(dma));
++		if (error)
++			return error;
++	}
++	if (ts->cascade) {
++		error = nvt_write_value(ts, NVT_AUTO_COPY, 0x69, 1);
++		if (error)
++			return error;
++	}
++
++	for (i = 0; i < ts->num_partitions; i++) {
++		struct nvt_partition *part = &ts->partitions[i];
++
++		if (!part->size)
++			continue;
++		for (offset = 0; offset <= part->size; offset += length) {
++			length = min_t(u32, NVT_FIRMWARE_BURST_SIZE, part->size + 1 - offset);
++			error = nvt_write(ts, part->address + offset,
++					  ts->firmware->data + part->offset + offset, length);
++			if (error)
++				return error;
++		}
++	}
++
++	if (ts->cascade) {
++		for (i = 0; i < 200; i++) {
++			error = nvt_read(ts, NVT_DMA_STATUS, &copy, 1);
++			if (error)
++				return error;
++			if (!copy)
++				break;
++			usleep_range(1000, 2000);
++		}
++		if (i == 200)
++			return -ETIMEDOUT;
++	}
++
++	error = nvt_write(ts, NVT_RESET_COMPLETE, zero, 6);
++	if (error)
++		return error;
++	error = nvt_write(ts, NVT_HOST_CMD, crc_command, sizeof(crc_command));
++	if (error)
++		return error;
++	error = nvt_write_value(ts, NVT_BOOT_READY, 1, 1);
++	if (error)
++		return error;
++	usleep_range(5000, 6000);
++
++	for (i = 0; i < 100; i++) {
++		usleep_range(10000, 11000);
++		if (READ_ONCE(ts->stopping))
++			return -ESHUTDOWN;
++		error = nvt_read(ts, NVT_RESET_COMPLETE, &state, 1);
++		if (error)
++			return error;
++		if (state >= 0xa1 && state <= 0xaf)
++			break;
++	}
++	if (i == 100)
++		return -ETIMEDOUT;
++
++	error = nvt_read(ts, NVT_FW_INFO, info, sizeof(info));
++	if (error)
++		return error;
++	if (info[0] + info[1] != 0xff)
++		return -EBADMSG;
++
++	/* Only the rejection zones depend on it: touch still works without. */
++	error = nvt_configure_rotation(ts);
++	if (error)
++		dev_warn(&ts->spi->dev, "Rotation command failed: %d\n", error);
++
++	if (ts->palm_mode != NVT_PALM_NORMAL) {
++		error = nvt_configure_palm(ts);
++		if (error)
++			dev_warn(&ts->spi->dev, "Palm mode command failed: %d\n",
++				 error);
++	}
++
++	return ts->pen ? nvt_configure_pen(ts) : 0;
++}
++
++static void nvt_release_pen(struct nvt_ts *ts)
++{
++	if (!ts->pen)
++		return;
++	input_report_abs(ts->pen, ABS_PRESSURE, 0);
++	input_report_key(ts->pen, BTN_TOUCH, 0);
++	input_report_key(ts->pen, BTN_TOOL_PEN, 0);
++	input_report_key(ts->pen, BTN_STYLUS, 0);
++	input_report_key(ts->pen, BTN_STYLUS2, 0);
++	input_sync(ts->pen);
++}
++
++static void nvt_release_contacts(struct nvt_ts *ts)
++{
++	unsigned int i;
++
++	for (i = 0; i < NVT_MAX_CONTACTS; i++) {
++		input_mt_slot(ts->input, i);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
++	}
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++	nvt_release_pen(ts);
++	ts->active_slots = 0;
++	ts->invalid_report = false;
++}
++
++static void nvt_release_invalid_report(struct work_struct *work)
++{
++	struct nvt_ts *ts = container_of(to_delayed_work(work), struct nvt_ts,
++				       release_work);
++
++	mutex_lock(&ts->io_lock);
++	if (ts->running && ts->invalid_report)
++		nvt_release_contacts(ts);
++	mutex_unlock(&ts->io_lock);
++}
++
++static void nvt_report_pen(struct nvt_ts *ts, const u8 *frame)
++{
++	unsigned int x, y, pressure, distance;
++
++	if (!ts->pen)
++		return;
++	if (frame[65] == NVT_PEN_NONE) {
++		nvt_release_pen(ts);
++		return;
++	}
++	if (frame[65] != NVT_PEN_FORMAT)
++		return; /* 0xf0: the pen's ID instead of a position */
++
++	/* Keep the pen's 1/10 pixel resolution, unlike the finger contacts. */
++	x = get_unaligned_be16(frame + 66);
++	y = get_unaligned_be16(frame + 68);
++	if (x > ts->pen_prop.max_x + 1 || y > ts->pen_prop.max_y + 1)
++		return;
++	x = min(x, ts->pen_prop.max_x);
++	y = min(y, ts->pen_prop.max_y);
++	pressure = min_t(unsigned int, get_unaligned_be16(frame + 70), 4095);
++	if (pressure)
++		pressure = min_t(unsigned int,
++				 DIV_ROUND_UP(pressure * READ_ONCE(ts->pen_sensitivity), 100),
++				 4095);
++	distance = get_unaligned_be16(frame + 74);
++	WRITE_ONCE(ts->pen_battery, frame[77]);
++	touchscreen_report_pos(ts->pen, &ts->pen_prop, x, y, false);
++	input_report_abs(ts->pen, ABS_PRESSURE, pressure);
++	input_report_abs(ts->pen, ABS_TILT_X, clamp_t(s8, frame[72], -60, 60));
++	input_report_abs(ts->pen, ABS_TILT_Y, clamp_t(s8, frame[73], -60, 60));
++	input_report_abs(ts->pen, ABS_DISTANCE, min(distance, 1U));
++	input_report_key(ts->pen, BTN_TOUCH, !!pressure);
++	input_report_key(ts->pen, BTN_TOOL_PEN, !!pressure || !!distance);
++	input_report_key(ts->pen, BTN_STYLUS, frame[76] & BIT(0));
++	input_report_key(ts->pen, BTN_STYLUS2, frame[76] & BIT(1));
++	input_sync(ts->pen);
++}
++
++static int nvt_report_contacts(struct nvt_ts *ts, const u8 *frame)
++{
++	unsigned long seen = 0;
++	unsigned int i, id, x, y;
++	u8 checksum = 0;
++
++	for (i = 0; i < NVT_CHECKSUM_SIZE; i++)
++		checksum += frame[i];
++	if (checksum)
++		return -EBADMSG;
++
++	for (i = 0; i < NVT_MAX_CONTACTS; i++) {
++		const u8 *point = frame + i * 6;
++		unsigned int state = point[0] & 7;
++
++		if (state != 1 && state != 2)
++			continue;
++		id = point[0] >> 3;
++		if (!id || id > NVT_MAX_CONTACTS || test_and_set_bit(id - 1, &seen))
++			return -EINVAL;
++		x = get_unaligned_be16(point + 1);
++		y = get_unaligned_be16(point + 3);
++		if (x > (ts->prop.max_x + 1) * NVT_COORD_SCALE ||
++		    y > (ts->prop.max_y + 1) * NVT_COORD_SCALE)
++			return -ERANGE;
++	}
++
++	for (i = 0; i < NVT_MAX_CONTACTS; i++) {
++		const u8 *point = frame + i * 6;
++		unsigned int state = point[0] & 7;
++
++		if (state != 1 && state != 2)
++			continue;
++		id = (point[0] >> 3) - 1;
++		x = min_t(unsigned int, get_unaligned_be16(point + 1) / NVT_COORD_SCALE,
++			  ts->prop.max_x);
++		y = min_t(unsigned int, get_unaligned_be16(point + 3) / NVT_COORD_SCALE,
++			  ts->prop.max_y);
++		input_mt_slot(ts->input, id);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
++		touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
++		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, max_t(u8, point[5], 1));
++		input_report_abs(ts->input, ABS_MT_PRESSURE, max_t(u8, frame[98 + i], 1));
++	}
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++	nvt_report_pen(ts, frame);
++	ts->active_slots = seen;
 +	return 0;
 +}
 +
-+static int nvt_nt36523n_recover_firmware(struct nvt_nt36523n *nvt)
++static int nvt_recover(struct nvt_ts *ts, u8 marker)
 +{
++	unsigned int attempt;
 +	int error;
 +
-+	if (nvt->wdt_fe_recovery) {
-+		error = nvt_write_addr(nvt, NVT_SWRST_SIF_ADDR, 0xaa);
++	if (marker == 0xfe) {
++		error = nvt_write_value(ts, NVT_SW_RESET, 0xaa, 1);
 +		if (error)
-+			return nvt_firmware_step_error(nvt, error,
-+					       "WDT reset-idle");
++			return error;
 +		usleep_range(15000, 16000);
-+
-+		error = nvt_write_addr(nvt, NVT_ACI_ERROR_FLAG_ADDR, 0xa5);
++		error = nvt_write_value(ts, NVT_ACI_CLEAR, 0xa5, 1);
 +		if (error)
-+			return nvt_firmware_step_error(nvt, error,
-+					       "ACI error set");
-+		error = nvt_write_addr(nvt, NVT_ACI_ERROR_FLAG_ADDR, 0);
++			return error;
++		error = nvt_write_value(ts, NVT_ACI_CLEAR, 0, 1);
 +		if (error)
-+			return nvt_firmware_step_error(nvt, error,
-+					       "ACI error clear");
++			return error;
 +	}
 +
-+	error = nvt_nt36523n_read_history(nvt, NVT_HISTORY_EVENT0_ADDR);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "history event 0 read");
-+	error = nvt_nt36523n_read_history(nvt, NVT_HISTORY_EVENT1_ADDR);
-+	if (error)
-+		return nvt_firmware_step_error(nvt, error, "history event 1 read");
++	for (attempt = 0; attempt < NVT_STARTUP_ATTEMPTS; attempt++) {
++		/* Don't hold off nvt_stop() (and so panel disable) for retries. */
++		if (READ_ONCE(ts->stopping))
++			return -ESHUTDOWN;
++		error = nvt_download_firmware(ts);
++		if (!error)
++			return 0;
++	}
 +
-+	return nvt_test_firmware_download(nvt);
++	return error;
 +}
 +
-+static void nvt_nt36523n_recovery_work(struct work_struct *work)
++static void nvt_fault(struct nvt_ts *ts, int irq)
 +{
-+	struct nvt_nt36523n *nvt = container_of(work, struct nvt_nt36523n,
-+						recovery_work);
-+	struct device *dev = &nvt->spi->dev;
++	nvt_release_contacts(ts);
++	ts->faulted = true;
++	disable_irq_nosync(irq);
++	dev_err(&ts->spi->dev, "Touch stopped; retry on next panel prepare\n");
++}
++
++static irqreturn_t nvt_irq(int irq, void *context)
++{
++	struct nvt_ts *ts = context;
++	u8 frame[NVT_REPORT_SIZE];
++	unsigned int i;
++	bool watchdog = true, handshake = true;
 +	int error;
-+	int reset_error;
 +
-+	mutex_lock(&nvt->state_lock);
-+	if (nvt->stopping || !nvt->running)
-+		goto unlock;
-+
-+	disable_irq(nvt->spi->irq);
-+	nvt_nt36523n_release_contacts(nvt);
-+	if (atomic_read(&nvt->recovery_state) == NVT_RECOVERY_STOPPED) {
-+		dev_err(dev, "firmware WDT repeated after recovery; stopping touch\n");
-+		goto stop;
++	/*
++	 * Never wait for resume here: suspend_device_irqs() synchronizes
++	 * with this thread, and resume can take two seconds. Read the
++	 * report once resumed; an unread report can make the firmware miss
++	 * the next gesture.
++	 */
++	if (READ_ONCE(ts->suspended)) {
++		WRITE_ONCE(ts->irq_deferred, true);
++		if (device_may_wakeup(&ts->spi->dev))
++			pm_wakeup_hard_event(&ts->spi->dev);
++		return IRQ_HANDLED;
 +	}
 +
-+	dev_warn(dev, "attempting one firmware WDT recovery\n");
-+	error = nvt_nt36523n_recover_firmware(nvt);
-+	if (error)
-+		goto stop;
++	mutex_lock(&ts->io_lock);
++	if (!ts->running)
++		goto out;
 +
-+	error = nvt_set_page(nvt, NVT_EVENT_BUF_ADDR);
++	error = nvt_read(ts, NVT_EVENT, frame, sizeof(frame));
 +	if (error) {
-+		dev_err_probe(dev, error,
-+			      "failed to select event page after recovery\n");
-+		goto stop;
++		if (error == -ESHUTDOWN)
++			goto out;
++		dev_err_ratelimited(&ts->spi->dev, "Report read failed: %d\n", error);
++		nvt_release_contacts(ts);
++		if (++ts->io_failures > 10)
++			nvt_fault(ts, irq);
++		goto out;
++	}
++	ts->io_failures = 0;
++
++	for (i = 0; i < 6; i++) {
++		watchdog &= frame[i] == 0xfd || frame[i] == 0xfe;
++		handshake &= frame[i] == 0x77;
 +	}
 +
-+	nvt->wdt_frames = 0;
-+	nvt->logged_bad_packet = false;
-+	nvt->logged_unknown_pen_fmt = false;
-+	nvt->irq_enable_jiffies = jiffies;
-+	atomic_set(&nvt->recovery_state, NVT_RECOVERY_COMPLETE);
-+	enable_irq(nvt->spi->irq);
-+	dev_info(dev, "firmware WDT recovery completed\n");
-+	goto unlock;
++	if (ts->gesture_mode) {
++		u8 gesture_id = frame[0] >> 3;
 +
-+stop:
-+	nvt->running = false;
-+	atomic_set(&nvt->recovery_state, NVT_RECOVERY_STOPPED);
-+	reset_error = gpiod_set_value_cansleep(nvt->reset_gpio, 1);
-+	if (reset_error)
-+		dev_err(dev, "failed to assert reset after WDT failure: %d\n",
-+			reset_error);
-+
-+unlock:
-+	mutex_unlock(&nvt->state_lock);
-+}
-+
-+static bool nvt_nt36523n_is_wdt_frame(const u8 *points)
-+{
-+	int i;
-+
-+	for (i = 0; i < 6; i++)
-+		if (points[i] != 0xfd && points[i] != 0xfe)
-+			return false;
-+
-+	return true;
-+}
-+
-+static bool nvt_nt36523n_queue_recovery(struct nvt_nt36523n *nvt,
-+					const u8 *points)
-+{
-+	int state;
-+
-+	if (!nvt_nt36523n_is_wdt_frame(points)) {
-+		nvt->wdt_frames = 0;
-+		return false;
-+	}
-+	if (++nvt->wdt_frames < NVT_WDT_FRAME_LIMIT)
-+		return false;
-+
-+	nvt->wdt_frames = 0;
-+	state = atomic_cmpxchg(&nvt->recovery_state, NVT_RECOVERY_ELIGIBLE,
-+			       NVT_RECOVERY_PENDING);
-+	if (state == NVT_RECOVERY_ELIGIBLE)
-+		nvt->wdt_fe_recovery = points[0] == 0xfe;
-+	if (state == NVT_RECOVERY_COMPLETE)
-+		state = atomic_cmpxchg(&nvt->recovery_state,
-+				       NVT_RECOVERY_COMPLETE,
-+				       NVT_RECOVERY_STOPPED);
-+	if (state == NVT_RECOVERY_ELIGIBLE || state == NVT_RECOVERY_COMPLETE)
-+		schedule_work(&nvt->recovery_work);
-+
-+	return true;
-+}
-+
-+static irqreturn_t nvt_nt36523n_irq(int irq, void *data)
-+{
-+	struct nvt_nt36523n *nvt = data;
-+	struct input_dev *input = nvt->input;
-+	u8 points[NVT_POINT_DATA_LEN];
-+	u8 checksum = 0;
-+	int error;
-+	int i;
-+
-+	error = nvt_spi_read(nvt, 0, points, sizeof(points));
-+	if (error) {
-+		dev_err_ratelimited(&nvt->spi->dev,
-+				    "failed to read touch data: %d\n", error);
-+		nvt_nt36523n_release_contacts(nvt);
-+		return IRQ_HANDLED;
-+	}
-+	if (nvt_nt36523n_queue_recovery(nvt, points)) {
-+		nvt_nt36523n_release_contacts(nvt);
-+		return IRQ_HANDLED;
-+	}
-+
-+	for (i = 0; i < NVT_POINT_CHECKSUM_LEN; i++)
-+		checksum += points[i];
-+	if (checksum) {
-+		if (time_before(jiffies,
-+				nvt->irq_enable_jiffies + msecs_to_jiffies(250))) {
-+			dev_dbg(&nvt->spi->dev,
-+				"dropping stale post-init touch packet (checksum 0x%02x)\n",
-+				checksum);
-+			nvt_nt36523n_release_contacts(nvt);
-+			return IRQ_HANDLED;
++		/*
++		 * The firmware watchdog fires in gesture mode too, and then
++		 * floods fd/fe reports at ~1 kHz, aborting every suspend.
++		 * Reload it like the stock driver does, and re-arm gestures.
++		 */
++		if (watchdog) {
++			if (++ts->recovery_frames <= 10)
++				goto out;
++			ts->recovery_frames = 0;
++			if (ts->gesture_recoveries++ < NVT_STARTUP_ATTEMPTS) {
++				error = nvt_recover(ts, frame[0]);
++				if (!error)
++					error = nvt_write_value(ts, NVT_HOST_CMD, 0x13, 1);
++				dev_warn(&ts->spi->dev,
++					 "Gesture-mode firmware reset (%u) %us after gesture entry: %s (%d)\n",
++					 ts->gesture_recoveries,
++					 jiffies_to_msecs(jiffies - ts->gesture_since) / 1000,
++					 error ? "recovery failed" : "firmware reloaded",
++					 error);
++				if (!error || error == -ESHUTDOWN)
++					goto out;
++			}
++			dev_err(&ts->spi->dev, "Wake gestures off until the panel is on\n");
++			nvt_fault(ts, irq);
++			goto out;
 +		}
-+		if (!nvt->logged_bad_packet) {
-+			dev_err(&nvt->spi->dev,
-+				"first invalid touch packet[0:64]: %64phN\n",
-+				points);
-+			dev_err(&nvt->spi->dev,
-+				"first invalid touch packet[64:108]: %44phN\n",
-+				&points[64]);
-+			nvt->logged_bad_packet = true;
++		ts->recovery_frames = 0;
++
++		if (gesture_id == 30 && frame[1] == 1)
++			gesture_id = frame[2];
++		if (gesture_id == 15) {
++			input_report_key(ts->input, KEY_WAKEUP, 1);
++			input_sync(ts->input);
++			input_report_key(ts->input, KEY_WAKEUP, 0);
++			input_sync(ts->input);
++			WRITE_ONCE(ts->wake_gesture_at, jiffies);
++			WRITE_ONCE(ts->wake_gesture, true);
++			/*
++			 * A soft wakeup event is ignored unless userspace armed
++			 * wakeup_count; a hard one aborts a suspend that is
++			 * already past the freezer.
++			 */
++			if (device_may_wakeup(&ts->spi->dev))
++				pm_wakeup_hard_event(&ts->spi->dev);
 +		}
-+		dev_err_ratelimited(&nvt->spi->dev,
-+				    "touch packet checksum is 0x%02x\n",
-+				    checksum);
-+		nvt_nt36523n_release_contacts(nvt);
-+		return IRQ_HANDLED;
++		goto out;
 +	}
 +
-+	/* Consume Lenovo stylus side-channel state/wakeup notification packets. */
-+	if ((points[0] >> 3) == NVT_STYLUS_EVENT_ID &&
-+	    points[1] == NVT_STYLUS_EVENT_SUBTYPE) {
-+		dev_dbg(&nvt->spi->dev, "stylus state event: %#02x\n",
-+			points[2]);
-+		return IRQ_HANDLED;
++	if (watchdog) {
++		if (++ts->recovery_frames <= 10)
++			goto out;
++		ts->recovery_frames = 0;
++		nvt_release_contacts(ts);
++		error = nvt_recover(ts, frame[0]);
++		if (!error) {
++			ts->recovery_attempts = 0;
++			ts->recoveries++;
++			dev_warn_ratelimited(&ts->spi->dev,
++					     "Controller watchdog; firmware reloaded (%u since start)\n",
++					     ts->recoveries);
++			goto out;
++		}
++		if (error == -ESHUTDOWN)
++			goto out;
++		dev_err(&ts->spi->dev, "Firmware recovery failed: %d\n", error);
++		if (++ts->recovery_attempts >= NVT_STARTUP_ATTEMPTS)
++			nvt_fault(ts, irq);
++		goto out;
++	}
++	ts->recovery_frames = 0;
++	if (handshake)
++		goto out;
++	if ((frame[0] >> 3) == NVT_STYLUS_EVENT && frame[1] == NVT_STYLUS_FUNCPAGE) {
++		/* 0: left pen mode, 1: pen detected, 2: entered pen mode */
++		dev_dbg(&ts->spi->dev, "Stylus state %u (pen mode %d)\n",
++			frame[2], ts->pen_mode);
++		if (frame[2] != ts->stylus_state) {
++			WRITE_ONCE(ts->stylus_state, frame[2]);
++			sysfs_notify(&ts->spi->dev.kobj, NULL, "stylus_state");
++		}
++		if (ts->pen && frame[2] == 1) {
++			input_report_key(ts->pen, BTN_TOOL_PEN, 1);
++			input_sync(ts->pen);
++			input_report_key(ts->pen, BTN_TOOL_PEN, 0);
++			input_sync(ts->pen);
++		}
++		goto out;
 +	}
 +
-+	for (i = 0; i < NVT_MAX_TOUCHES; i++) {
-+		size_t pos = i * NVT_TOUCH_RECORD_LEN;
-+		u8 id = points[pos] >> 3;
-+		u8 status = points[pos] & GENMASK(2, 0);
-+		u16 x;
-+		u16 y;
-+		u8 width;
-+		u8 pressure;
-+
-+		if (!id || id > NVT_MAX_TOUCHES ||
-+		    (status != 1 && status != 2))
-+			continue;
-+
-+		x = get_unaligned_be16(&points[pos + 1]);
-+		y = get_unaligned_be16(&points[pos + 3]);
-+		if (x > NVT_TOUCH_MAX_X || y > NVT_TOUCH_MAX_Y)
-+			continue;
-+
-+		width = max_t(u8, points[pos + 5], 1);
-+		pressure = max_t(u8, points[98 + i], 1);
-+
-+		input_mt_slot(input, id - 1);
-+		input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
-+		touchscreen_report_pos(input, &nvt->prop, x, y, true);
-+		input_report_abs(input, ABS_MT_TOUCH_MAJOR, width);
-+		input_report_abs(input, ABS_MT_PRESSURE, pressure);
++	error = nvt_report_contacts(ts, frame);
++	if (!error) {
++		ts->recovery_attempts = 0;
++		ts->invalid_report = false;
++		cancel_delayed_work(&ts->release_work);
++	} else {
++		if (ts->active_slots || ts->pen) {
++			ts->invalid_report = true;
++			schedule_delayed_work(&ts->release_work, msecs_to_jiffies(250));
++		}
++		if (error != -EBADMSG)
++			dev_warn_ratelimited(&ts->spi->dev, "Invalid touch report: %d\n", error);
 +	}
-+
-+	input_mt_sync_frame(input);
-+	input_sync(input);
-+
-+	if (nvt->pen_registered && nvt->pen_enabled)
-+		nvt_nt36523n_report_pen(nvt, points);
-+
++out:
++	mutex_unlock(&ts->io_lock);
 +	return IRQ_HANDLED;
 +}
 +
-+static int nvt_nt36523n_pen_input_init(struct nvt_nt36523n *nvt)
++static int nvt_start(struct nvt_ts *ts)
 +{
-+	struct device *dev = &nvt->spi->dev;
-+	struct input_dev *pen;
 +	int error;
 +
-+	if (nvt->pen_registered)
++	if (ts->running || ts->suspended)
 +		return 0;
 +
-+	pen = devm_input_allocate_device(dev);
-+	if (!pen)
-+		return -ENOMEM;
-+
-+	pen->name = "NT36523N Capacitive Pen";
-+	pen->phys = "input/pen";
-+	pen->id.bustype = BUS_SPI;
-+	input_set_drvdata(pen, nvt);
-+
-+	__set_bit(INPUT_PROP_DIRECT, pen->propbit);
-+	input_set_capability(pen, EV_KEY, BTN_TOUCH);
-+	input_set_capability(pen, EV_KEY, BTN_TOOL_PEN);
-+	input_set_capability(pen, EV_KEY, BTN_STYLUS);
-+	input_set_capability(pen, EV_KEY, BTN_STYLUS2);
-+
-+	input_set_abs_params(pen, ABS_X, 0, NVT_TOUCH_MAX_X, 0, 0);
-+	input_set_abs_params(pen, ABS_Y, 0, NVT_TOUCH_MAX_Y, 0, 0);
-+	input_set_abs_params(pen, ABS_PRESSURE, 0, NVT_PEN_MAX_PRESSURE, 0, 0);
-+	input_set_abs_params(pen, ABS_DISTANCE, 0, NVT_PEN_MAX_DISTANCE, 0, 0);
-+	input_set_abs_params(pen, ABS_TILT_X, NVT_PEN_TILT_MIN,
-+			     NVT_PEN_TILT_MAX, 0, 0);
-+	input_set_abs_params(pen, ABS_TILT_Y, NVT_PEN_TILT_MIN,
-+			     NVT_PEN_TILT_MAX, 0, 0);
-+
-+	touchscreen_parse_properties(pen, false, &nvt->pen_prop);
-+
-+	input_abs_set_res(pen, ABS_X,
-+			  DIV_ROUND_CLOSEST(NVT_TOUCH_MAX_X, NVT_PANEL_WIDTH_MM));
-+	input_abs_set_res(pen, ABS_Y,
-+			  DIV_ROUND_CLOSEST(NVT_TOUCH_MAX_Y, NVT_PANEL_HEIGHT_MM));
-+	input_abs_set_res(pen, ABS_TILT_X, NVT_PEN_TILT_RES);
-+	input_abs_set_res(pen, ABS_TILT_Y, NVT_PEN_TILT_RES);
-+
-+	error = input_register_device(pen);
++	mutex_lock(&ts->io_lock);
++	WRITE_ONCE(ts->stopping, false);
++	error = nvt_download_firmware(ts);
++	if (!error) {
++		ts->running = true;
++		ts->recoveries = 0;
++		ts->faulted = false;
++		ts->recovery_frames = 0;
++		ts->recovery_attempts = 0;
++		ts->io_failures = 0;
++	}
++	mutex_unlock(&ts->io_lock);
 +	if (error)
-+		return error;
++		return dev_err_probe(&ts->spi->dev, error, "Firmware startup failed\n");
 +
-+	nvt->pen_input = pen;
-+	nvt->pen_registered = true;
++	enable_irq(ts->spi->irq);
 +	return 0;
 +}
 +
-+static int nvt_nt36523n_input_init(struct nvt_nt36523n *nvt)
++static void nvt_startup_work(struct work_struct *work)
 +{
-+	struct device *dev = &nvt->spi->dev;
-+	struct input_dev *input;
++	struct nvt_ts *ts = container_of(to_delayed_work(work), struct nvt_ts,
++				       startup_work);
 +	int error;
 +
-+	if (!nvt->input_registered) {
-+		input = devm_input_allocate_device(dev);
-+		if (!input)
-+			return -ENOMEM;
-+
-+		input->name = "NT36523N Capacitive Touchscreen";
-+		input->id.bustype = BUS_SPI;
-+		input_set_drvdata(input, nvt);
-+		input_set_capability(input, EV_KEY, BTN_TOUCH);
-+		input_set_abs_params(input, ABS_MT_POSITION_X, 0,
-+				     NVT_TOUCH_MAX_X, 0, 0);
-+		input_set_abs_params(input, ABS_MT_POSITION_Y, 0,
-+				     NVT_TOUCH_MAX_Y, 0, 0);
-+		input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, U8_MAX,
-+				     0, 0);
-+		input_set_abs_params(input, ABS_MT_PRESSURE, 0,
-+				     NVT_TOUCH_MAX_PRESSURE, 0, 0);
-+		touchscreen_parse_properties(input, true, &nvt->prop);
-+
-+		error = input_mt_init_slots(input, NVT_MAX_TOUCHES,
-+					    INPUT_MT_DIRECT |
-+					    INPUT_MT_DROP_UNUSED);
-+		if (error)
-+			return error;
-+
-+		error = input_register_device(input);
-+		if (error)
-+			return error;
-+
-+		nvt->input = input;
-+		nvt->input_registered = true;
++	mutex_lock(&ts->state_lock);
++	if (ts->prepared && ts->enabled && !ts->suspended && !ts->running) {
++		ts->startup_attempts++;
++		error = nvt_start(ts);
++		if (error && error != -ENODEV &&
++		    ts->startup_attempts < NVT_STARTUP_ATTEMPTS)
++			mod_delayed_work(system_wq, &ts->startup_work,
++					 msecs_to_jiffies(NVT_STARTUP_RETRY_MS));
 +	}
-+
-+	return nvt_nt36523n_pen_input_init(nvt);
++	mutex_unlock(&ts->state_lock);
 +}
 +
-+static ssize_t pen_enable_show(struct device *dev,
-+			       struct device_attribute *attr, char *buf)
++static void nvt_queue_startup(struct nvt_ts *ts)
 +{
-+	struct nvt_nt36523n *nvt = dev_get_drvdata(dev);
-+	bool enabled;
-+
-+	mutex_lock(&nvt->state_lock);
-+	enabled = nvt->pen_enabled;
-+	mutex_unlock(&nvt->state_lock);
-+
-+	return sysfs_emit(buf, "%u\n", enabled);
++	if (ts->prepared && ts->enabled && !ts->suspended && !ts->running) {
++		ts->startup_attempts = 0;
++		mod_delayed_work(system_wq, &ts->startup_work,
++				 msecs_to_jiffies(NVT_STARTUP_DELAY_MS));
++	}
 +}
 +
-+static ssize_t pen_enable_store(struct device *dev,
-+				struct device_attribute *attr,
-+				const char *buf, size_t count)
++static void nvt_stop(struct nvt_ts *ts)
 +{
-+	struct nvt_nt36523n *nvt = dev_get_drvdata(dev);
-+	bool val;
-+	int error = 0;
-+
-+	error = kstrtobool(buf, &val);
-+	if (error)
-+		return error;
-+
-+	mutex_lock(&nvt->state_lock);
-+	if (nvt->stopping) {
-+		error = -ESHUTDOWN;
-+		goto unlock;
-+	}
-+	if (val == nvt->pen_enabled)
-+		goto unlock;
-+
-+	if (nvt->running) {
-+		disable_irq(nvt->spi->irq);
-+		error = nvt_set_pen_state(nvt, val);
-+		if (!error) {
-+			nvt->pen_enabled = val;
-+			if (!val)
-+				nvt_nt36523n_release_pen(nvt);
-+		}
-+		if (nvt_set_page(nvt, NVT_EVENT_BUF_ADDR))
-+			dev_warn(dev, "failed to restore event page after pen toggle\n");
-+		enable_irq(nvt->spi->irq);
-+	} else {
-+		nvt->pen_enabled = val;
-+	}
-+
-+unlock:
-+	mutex_unlock(&nvt->state_lock);
-+	return error ? error : count;
-+}
-+
-+static DEVICE_ATTR_RW(pen_enable);
-+
-+static struct attribute *nvt_nt36523n_attrs[] = {
-+	&dev_attr_pen_enable.attr,
-+	NULL,
-+};
-+
-+static const struct attribute_group nvt_nt36523n_attr_group = {
-+	.attrs = nvt_nt36523n_attrs,
-+};
-+
-+static int nvt_nt36523n_run_test(struct nvt_nt36523n *nvt)
-+{
-+	struct device *dev = &nvt->spi->dev;
-+	u8 id[NVT_ID_LEN] = { };
 +	int error;
-+	int reset_error;
-+	int retry;
 +
-+	/* The downstream host-download sequence performs this while reset is low. */
-+	usleep_range(1000, 2000);
-+	error = nvt_write_addr(nvt, NVT_ENG_RESET_ADDR, 0x5a);
++	if (!ts->running)
++		return;
++
++	/* Let an in-flight watchdog recovery bail out before we wait for it. */
++	WRITE_ONCE(ts->stopping, true);
++	disable_irq(ts->spi->irq);
++	cancel_delayed_work_sync(&ts->release_work);
++	mutex_lock(&ts->io_lock);
++	if (ts->faulted)
++		enable_irq(ts->spi->irq);
++	ts->running = false;
++	ts->faulted = false;
++	nvt_release_contacts(ts);
++	error = nvt_write_value(ts, NVT_HOST_CMD, 0x11, 1);
 +	if (error)
-+		goto out_assert_reset;
++		dev_warn(&ts->spi->dev, "Deep sleep command failed: %d\n", error);
++	mutex_unlock(&ts->io_lock);
++}
 +
-+	usleep_range(1000, 2000);
-+	error = gpiod_set_value_cansleep(nvt->reset_gpio, 0);
++static void nvt_deferred_report(struct work_struct *work)
++{
++	struct nvt_ts *ts = container_of(work, struct nvt_ts, deferred_work);
++
++	nvt_irq(ts->spi->irq, ts);
++}
++
++static void nvt_sync_panel_wakeup(struct nvt_ts *ts)
++{
++	if (ts->follower.panel && ts->follower.panel->dev)
++		device_set_wakeup_enable(ts->follower.panel->dev,
++					 device_may_wakeup(&ts->spi->dev));
++}
++
++static void nvt_enter_gesture(struct nvt_ts *ts)
++{
++	int error;
++
++	if (!ts->running || ts->gesture_mode)
++		return;
++
++	cancel_delayed_work_sync(&ts->release_work);
++	mutex_lock(&ts->io_lock);
++	nvt_release_contacts(ts);
++	error = nvt_write_value(ts, NVT_HOST_CMD, 0x13, 1);
++	if (!error) {
++		ts->gesture_mode = true;
++		ts->gesture_since = jiffies;
++		ts->gesture_recoveries = 0;
++		ts->recovery_frames = 0;
++		WRITE_ONCE(ts->wake_gesture, false);
++	}
++	mutex_unlock(&ts->io_lock);
 +	if (error) {
-+		dev_err_probe(dev, error, "failed to deassert reset\n");
-+		goto out_assert_reset;
-+	}
-+	usleep_range(10000, 11000);
-+
-+	for (retry = 0; retry < 3; retry++) {
-+		error = nvt_read_trim_id(nvt, id);
-+		if (!error && nvt_is_nt36523n(id))
-+			break;
++		dev_warn(&ts->spi->dev, "Gesture mode command failed: %d\n", error);
++		nvt_stop(ts);
++		return;
 +	}
 +
-+	if (error)
-+		dev_err_probe(dev, error, "failed to read trim ID\n");
-+	else if (!nvt_is_nt36523n(id))
-+		error = dev_err_probe(dev, -ENODEV,
-+				      "unsupported trim ID %*ph\n", NVT_ID_LEN, id);
++	/*
++	 * Let the firmware settle into gesture mode before the panel sends
++	 * display off and sleep in (the stock driver waits 50 ms as well):
++	 * otherwise it often trips its watchdog (fd/fe reports) and then
++	 * cannot be reloaded while the display half sleeps.
++	 */
++	msleep(50);
++}
++
++static void nvt_stop_gesture(struct nvt_ts *ts)
++{
++	if (!ts->gesture_mode)
++		return;
++
++	WRITE_ONCE(ts->stopping, true);
++	disable_irq(ts->spi->irq);
++	cancel_delayed_work_sync(&ts->release_work);
++	mutex_lock(&ts->io_lock);
++	if (ts->faulted)
++		enable_irq(ts->spi->irq);
++	ts->running = false;
++	ts->gesture_mode = false;
++	WRITE_ONCE(ts->wake_gesture, false);
++	ts->faulted = false;
++	mutex_unlock(&ts->io_lock);
++}
++
++static int nvt_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct nvt_ts *ts = container_of(follower, struct nvt_ts, follower);
++
++	mutex_lock(&ts->state_lock);
++	nvt_stop_gesture(ts);
++	ts->prepared = true;
++	mutex_unlock(&ts->state_lock);
++	return 0;
++}
++
++static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct nvt_ts *ts = container_of(follower, struct nvt_ts, follower);
++
++	mutex_lock(&ts->state_lock);
++	nvt_sync_panel_wakeup(ts);
++	ts->prepared = false;
++	ts->enabled = false;
++	mutex_unlock(&ts->state_lock);
++	cancel_delayed_work_sync(&ts->startup_work);
++	mutex_lock(&ts->state_lock);
++	if (!ts->gesture_mode)
++		nvt_stop(ts);
++	mutex_unlock(&ts->state_lock);
++	return 0;
++}
++
++static int nvt_panel_enabled(struct drm_panel_follower *follower)
++{
++	struct nvt_ts *ts = container_of(follower, struct nvt_ts, follower);
++
++	mutex_lock(&ts->state_lock);
++	ts->enabled = true;
++	nvt_queue_startup(ts);
++	mutex_unlock(&ts->state_lock);
++	return 0;
++}
++
++static int nvt_panel_disabling(struct drm_panel_follower *follower)
++{
++	struct nvt_ts *ts = container_of(follower, struct nvt_ts, follower);
++
++	mutex_lock(&ts->state_lock);
++	nvt_sync_panel_wakeup(ts);
++	ts->enabled = false;
++	mutex_unlock(&ts->state_lock);
++	cancel_delayed_work_sync(&ts->startup_work);
++	mutex_lock(&ts->state_lock);
++	if (device_may_wakeup(&ts->spi->dev) && ts->running)
++		nvt_enter_gesture(ts);
 +	else
-+		error = nvt_test_firmware_download(nvt);
-+
-+out_assert_reset:
-+	if (!error)
-+		return 0;
-+
-+	reset_error = gpiod_set_value_cansleep(nvt->reset_gpio, 1);
-+	if (reset_error)
-+		return dev_err_probe(dev, reset_error,
-+				     "failed to assert reset after trim ID %*ph\n",
-+				     NVT_ID_LEN, id);
-+
-+	return error;
-+}
-+
-+static int nvt_nt36523n_panel_prepared(struct drm_panel_follower *follower)
-+{
-+	struct nvt_nt36523n *nvt = container_of(follower, struct nvt_nt36523n,
-+						panel_follower);
-+	int error;
-+	int reset_error;
-+
-+	mutex_lock(&nvt->state_lock);
-+	if (nvt->stopping) {
-+		error = -ESHUTDOWN;
-+		goto unlock;
-+	}
-+	if (nvt->running) {
-+		error = 0;
-+		goto unlock;
-+	}
-+
-+	error = nvt_nt36523n_run_test(nvt);
-+	if (error)
-+		goto unlock;
-+
-+	error = nvt_nt36523n_input_init(nvt);
-+	if (error) {
-+		dev_err_probe(&nvt->spi->dev, error,
-+			      "failed to register finger input\n");
-+		goto assert_reset;
-+	}
-+	error = nvt_set_page(nvt, NVT_EVENT_BUF_ADDR);
-+	if (error) {
-+		dev_err_probe(&nvt->spi->dev, error,
-+			      "failed to select event page\n");
-+		goto assert_reset;
-+	}
-+
-+	nvt->logged_bad_packet = false;
-+	nvt->logged_unknown_pen_fmt = false;
-+	nvt->wdt_frames = 0;
-+	nvt->irq_enable_jiffies = jiffies;
-+	atomic_set(&nvt->recovery_state, NVT_RECOVERY_ELIGIBLE);
-+	nvt->running = true;
-+	enable_irq(nvt->spi->irq);
-+	dev_info(&nvt->spi->dev,
-+		 "finger and active pen input ready (pen_enable=%u)\n",
-+		 nvt->pen_enabled);
-+	mutex_unlock(&nvt->state_lock);
++		nvt_stop(ts);
++	mutex_unlock(&ts->state_lock);
 +	return 0;
-+
-+assert_reset:
-+	reset_error = gpiod_set_value_cansleep(nvt->reset_gpio, 1);
-+	if (reset_error) {
-+		dev_err(&nvt->spi->dev,
-+			"failed to assert reset after input error: %d\n",
-+			reset_error);
-+		error = reset_error;
-+	}
-+
-+unlock:
-+	mutex_unlock(&nvt->state_lock);
-+	return error;
 +}
 +
-+static int nvt_nt36523n_panel_unpreparing(struct drm_panel_follower *follower)
-+{
-+	struct nvt_nt36523n *nvt = container_of(follower, struct nvt_nt36523n,
-+						panel_follower);
-+	int error;
-+
-+	mutex_lock(&nvt->state_lock);
-+	if (nvt->stopping) {
-+		error = gpiod_set_value_cansleep(nvt->reset_gpio, 1);
-+		goto unlock;
-+	}
-+
-+	if (nvt->running) {
-+		disable_irq(nvt->spi->irq);
-+		nvt->running = false;
-+		nvt_nt36523n_release_contacts(nvt);
-+	}
-+
-+	error = gpiod_set_value_cansleep(nvt->reset_gpio, 1);
-+	if (error)
-+		dev_err(&nvt->spi->dev,
-+			"failed to assert reset before panel unprepare\n");
-+
-+unlock:
-+	mutex_unlock(&nvt->state_lock);
-+	cancel_work_sync(&nvt->recovery_work);
-+	return error;
-+}
-+
-+static const struct drm_panel_follower_funcs nvt_nt36523n_panel_funcs = {
-+	.panel_prepared = nvt_nt36523n_panel_prepared,
-+	.panel_unpreparing = nvt_nt36523n_panel_unpreparing,
++static const struct drm_panel_follower_funcs nvt_panel_funcs = {
++	.panel_prepared = nvt_panel_prepared,
++	.panel_unpreparing = nvt_panel_unpreparing,
++	.panel_enabled = nvt_panel_enabled,
++	.panel_disabling = nvt_panel_disabling,
 +};
 +
-+static int nvt_nt36523n_probe(struct spi_device *spi)
++static int nvt_suspend(struct device *dev)
++{
++	struct nvt_ts *ts = spi_get_drvdata(to_spi_device(dev));
++
++	mutex_lock(&ts->state_lock);
++	WRITE_ONCE(ts->suspended, true);
++	mutex_unlock(&ts->state_lock);
++	cancel_delayed_work_sync(&ts->startup_work);
++	mutex_lock(&ts->state_lock);
++	/* A faulted controller's line is masked but would still wake via PDC. */
++	if (ts->gesture_mode && device_may_wakeup(dev) && !ts->faulted) {
++		/*
++		 * A double tap between blanking and the freezer reached a
++		 * session that is about to be frozen, and freeze_processes()
++		 * cleared its wakeup. Abort this suspend rather than lose it.
++		 */
++		if (READ_ONCE(ts->wake_gesture) &&
++		    time_before(jiffies, READ_ONCE(ts->wake_gesture_at) + 10 * HZ)) {
++			WRITE_ONCE(ts->wake_gesture, false);
++			pm_wakeup_hard_event(dev);
++		}
++		if (!ts->wake_armed && !enable_irq_wake(ts->spi->irq))
++			ts->wake_armed = true;
++	} else if (ts->gesture_mode) {
++		/* nvt_stop() would leave gesture_mode set and the IRQ unbalanced. */
++		bool faulted = ts->faulted;
++
++		nvt_stop_gesture(ts);
++		if (!faulted) {
++			mutex_lock(&ts->io_lock);
++			if (nvt_write_value(ts, NVT_HOST_CMD, 0x11, 1))
++				dev_warn(dev, "Deep sleep command failed\n");
++			mutex_unlock(&ts->io_lock);
++		}
++	} else {
++		nvt_stop(ts);
++	}
++	mutex_unlock(&ts->state_lock);
++	return 0;
++}
++
++static int nvt_resume(struct device *dev)
++{
++	struct nvt_ts *ts = spi_get_drvdata(to_spi_device(dev));
++
++	mutex_lock(&ts->state_lock);
++	if (ts->wake_armed) {
++		disable_irq_wake(ts->spi->irq);
++		ts->wake_armed = false;
++	}
++	WRITE_ONCE(ts->suspended, false);
++	if (READ_ONCE(ts->irq_deferred)) {
++		WRITE_ONCE(ts->irq_deferred, false);
++		schedule_work(&ts->deferred_work);
++	}
++	if (ts->gesture_mode && ts->prepared && ts->enabled)
++		nvt_stop_gesture(ts);
++	nvt_queue_startup(ts);
++	mutex_unlock(&ts->state_lock);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(nvt_pm_ops, nvt_suspend, nvt_resume);
++
++static void nvt_shutdown(struct spi_device *spi)
++{
++	nvt_suspend(&spi->dev);
++}
++
++static void nvt_cleanup(void *context)
++{
++	struct nvt_ts *ts = context;
++
++	mutex_lock(&ts->state_lock);
++	ts->prepared = false;
++	ts->enabled = false;
++	mutex_unlock(&ts->state_lock);
++	cancel_delayed_work_sync(&ts->startup_work);
++	mutex_lock(&ts->state_lock);
++	nvt_stop(ts);
++	mutex_unlock(&ts->state_lock);
++	cancel_work_sync(&ts->deferred_work);
++}
++
++static void nvt_release_firmware(void *context)
++{
++	release_firmware(context);
++}
++
++/*
++ * Units per mm from touchscreen-{x,y}-mm. libinput only treats the pen as a
++ * tablet tool (pressure, tilt, hover) when its axes have a resolution.
++ */
++static void nvt_set_resolution(struct nvt_ts *ts, struct input_dev *input,
++			       unsigned int abs_x, unsigned int abs_y,
++			       unsigned int scale, bool rotated_size)
++{
++	struct device *dev = &ts->spi->dev;
++	u32 x_mm, y_mm;
++
++	if (device_property_read_u32(dev, "touchscreen-x-mm", &x_mm) ||
++	    device_property_read_u32(dev, "touchscreen-y-mm", &y_mm) ||
++	    !x_mm || !y_mm)
++		return;
++	if (ts->prop.swap_x_y ^ rotated_size)
++		swap(x_mm, y_mm);
++	input_abs_set_res(input, abs_x,
++			  DIV_ROUND_CLOSEST((input_abs_get_max(ts->input, ABS_MT_POSITION_X) + 1) *
++					    scale, x_mm));
++	input_abs_set_res(input, abs_y,
++			  DIV_ROUND_CLOSEST((input_abs_get_max(ts->input, ABS_MT_POSITION_Y) + 1) *
++					    scale, y_mm));
++}
++
++static int nvt_setup_input(struct nvt_ts *ts)
++{
++	struct device *dev = &ts->spi->dev;
++	struct input_dev *input;
++	struct device_node *panel_np;
++	u32 rotation;
++	bool panel_rotated = false;
++	int error;
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++	ts->input = input;
++	input->name = "Novatek NT36523N Touchscreen";
++	input->id.bustype = BUS_SPI;
++	input_set_abs_params(input, ABS_MT_POSITION_X, 0, 1599, 0, 0);
++	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, 2559, 0, 0);
++	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	input_set_abs_params(input, ABS_MT_PRESSURE, 0, 255, 0, 0);
++	touchscreen_parse_properties(input, true, &ts->prop);
++	if (ts->prop.max_x >= 65535 / NVT_COORD_SCALE ||
++	    ts->prop.max_y >= 65535 / NVT_COORD_SCALE)
++		return -EINVAL;
++	nvt_set_resolution(ts, input, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, 1, false);
++	input_set_capability(input, EV_KEY, KEY_WAKEUP);
++	error = input_mt_init_slots(input, NVT_MAX_CONTACTS,
++				    INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (error)
++		return error;
++	error = input_register_device(input);
++	if (error)
++		return error;
++
++	panel_np = of_parse_phandle(dev->of_node, "panel", 0);
++	if (panel_np) {
++		if (!of_property_read_u32(panel_np, "rotation", &rotation) &&
++		    (rotation == 90 || rotation == 270))
++			panel_rotated = true;
++		of_node_put(panel_np);
++	}
++
++	if (!device_property_read_bool(dev, "novatek,pen-support"))
++		return 0;
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++	ts->pen = input;
++	input->name = "Novatek NT36523N Pen";
++	input->id.bustype = BUS_SPI;
++	__set_bit(INPUT_PROP_DIRECT, input->propbit);
++	input_set_capability(input, EV_KEY, BTN_TOUCH);
++	input_set_capability(input, EV_KEY, BTN_TOOL_PEN);
++	input_set_capability(input, EV_KEY, BTN_STYLUS);
++	input_set_capability(input, EV_KEY, BTN_STYLUS2);
++	ts->pen_prop = ts->prop;
++	ts->pen_prop.max_x = (ts->prop.max_x + 1) * NVT_COORD_SCALE - 1;
++	ts->pen_prop.max_y = (ts->prop.max_y + 1) * NVT_COORD_SCALE - 1;
++	input_set_abs_params(input, ABS_X, 0,
++			     (input_abs_get_max(ts->input, ABS_MT_POSITION_X) + 1) *
++			     NVT_COORD_SCALE - 1, 0, 0);
++	input_set_abs_params(input, ABS_Y, 0,
++			     (input_abs_get_max(ts->input, ABS_MT_POSITION_Y) + 1) *
++			     NVT_COORD_SCALE - 1, 0, 0);
++	/*
++	 * Mutter compares a tablet tool's physical size against the output
++	 * size, which is already in display orientation. Report the pen's
++	 * size in that orientation when the panel is mounted rotated, so the
++	 * pen is mapped to the panel and follows the output transform.
++	 */
++	nvt_set_resolution(ts, input, ABS_X, ABS_Y, NVT_COORD_SCALE,
++			   panel_rotated);
++	input_set_abs_params(input, ABS_PRESSURE, 0, 4095, 0, 0);
++	input_set_abs_params(input, ABS_DISTANCE, 0, 1, 0, 0);
++	input_set_abs_params(input, ABS_TILT_X, -60, 60, 0, 0);
++	input_set_abs_params(input, ABS_TILT_Y, -60, 60, 0, 0);
++	return input_register_device(input);
++}
++
++static ssize_t pen_mode_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ts->pen_mode));
++}
++
++/*
++ * The firmware scans for the active pen only in pen mode. Stock Android turns
++ * it on while its Bluetooth pen is connected; it is kept across firmware
++ * reloads (panel power cycles, watchdog recovery).
++ */
++static ssize_t pen_mode_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++	bool mode;
++	int error;
++
++	error = kstrtobool(buf, &mode);
++	if (error)
++		return error;
++
++	mutex_lock(&ts->io_lock);
++	if (mode == ts->pen_mode) {
++		mutex_unlock(&ts->io_lock);
++		return count;
++	}
++	ts->pen_mode = mode;
++	/* As for rotation: in gesture mode the next download applies it. */
++	if (ts->running && !ts->gesture_mode) {
++		error = nvt_configure_pen(ts);
++		if (error)
++			ts->pen_mode = !mode;
++		else if (!mode)
++			nvt_release_pen(ts);
++	}
++	mutex_unlock(&ts->io_lock);
++
++	return error ?: count;
++}
++static DEVICE_ATTR_RW(pen_mode);
++
++/* Battery level byte of the pen's last report, -1 before any report. */
++static ssize_t pen_battery_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ts->pen_battery));
++}
++static DEVICE_ATTR_RO(pen_battery);
++
++/*
++ * The firmware's own view of the pen: 0 left pen mode, 1 pen detected
++ * (sent while it waits for the display to switch to the pen refresh rate),
++ * 2 entered pen mode; -1 before the first report. Pollable.
++ */
++static ssize_t stylus_state_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++	u8 state = READ_ONCE(ts->stylus_state);
++
++	return sysfs_emit(buf, "%d\n", state == 0xff ? -1 : state);
++}
++static DEVICE_ATTR_RO(stylus_state);
++
++/* Pen pressure multiplier in percent (25..400, default 100). */
++static ssize_t pen_sensitivity_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(ts->pen_sensitivity));
++}
++
++static ssize_t pen_sensitivity_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++	u16 val;
++	int error;
++
++	error = kstrtou16(buf, 10, &val);
++	if (error)
++		return error;
++	if (val < 25 || val > 400)
++		return -EINVAL;
++
++	WRITE_ONCE(ts->pen_sensitivity, val);
++	return count;
++}
++static DEVICE_ATTR_RW(pen_sensitivity);
++
++static struct attribute *nvt_pen_attrs[] = {
++	&dev_attr_pen_mode.attr,
++	&dev_attr_pen_battery.attr,
++	&dev_attr_stylus_state.attr,
++	&dev_attr_pen_sensitivity.attr,
++	NULL
++};
++
++static umode_t nvt_pen_attr_visible(struct kobject *kobj,
++				    struct attribute *attr, int n)
++{
++	struct nvt_ts *ts = dev_get_drvdata(kobj_to_dev(kobj));
++
++	return ts && ts->pen ? attr->mode : 0;
++}
++
++static const struct attribute_group nvt_pen_group = {
++	.attrs = nvt_pen_attrs,
++	.is_visible = nvt_pen_attr_visible,
++};
++
++static ssize_t rotation_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(ts->rotation) * 90);
++}
++
++/*
++ * How far the device is turned from its natural (portrait) orientation, in
++ * degrees counter-clockwise: 0, 90, 180 or 270, Android's Display rotation
++ * numbering. The firmware then rejects edge and palm contacts along the edges
++ * the user holds. Kept across firmware reloads.
++ */
++static ssize_t rotation_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++	unsigned int degrees;
++	u8 old;
++	int error;
++
++	error = kstrtouint(buf, 10, &degrees);
++	if (error)
++		return error;
++	if (degrees % 90 || degrees > 270)
++		return -EINVAL;
++
++	/*
++	 * In gesture mode the firmware takes no other host command: one would
++	 * knock it out of gesture detection. The next download applies it.
++	 */
++	mutex_lock(&ts->io_lock);
++	old = ts->rotation;
++	WRITE_ONCE(ts->rotation, degrees / 90);
++	if (ts->running && !ts->gesture_mode && ts->rotation != old) {
++		error = nvt_configure_rotation(ts);
++		if (error)
++			WRITE_ONCE(ts->rotation, old);
++	}
++	mutex_unlock(&ts->io_lock);
++
++	return error ?: count;
++}
++static DEVICE_ATTR_RW(rotation);
++
++static ssize_t palm_mode_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", nvt_palm_modes[READ_ONCE(ts->palm_mode)]);
++}
++
++static ssize_t palm_mode_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct nvt_ts *ts = dev_get_drvdata(dev);
++	int mode, error = 0;
++	u8 old;
++
++	mode = sysfs_match_string(nvt_palm_modes, buf);
++	if (mode < 0)
++		return mode;
++
++	mutex_lock(&ts->io_lock);
++	old = ts->palm_mode;
++	WRITE_ONCE(ts->palm_mode, mode);
++	if (ts->running && !ts->gesture_mode && ts->palm_mode != old) {
++		error = nvt_configure_palm(ts);
++		if (error)
++			WRITE_ONCE(ts->palm_mode, old);
++	}
++	mutex_unlock(&ts->io_lock);
++
++	return error ?: count;
++}
++static DEVICE_ATTR_RW(palm_mode);
++
++static struct attribute *nvt_attrs[] = {
++	&dev_attr_rotation.attr,
++	&dev_attr_palm_mode.attr,
++	NULL
++};
++
++static const struct attribute_group nvt_group = {
++	.attrs = nvt_attrs,
++};
++
++static const struct attribute_group *nvt_groups[] = {
++	&nvt_group,
++	&nvt_pen_group,
++	NULL
++};
++
++static int nvt_probe(struct spi_device *spi)
 +{
 +	struct device *dev = &spi->dev;
-+	struct nvt_nt36523n *nvt;
++	struct nvt_ts *ts;
++	const char *firmware_name;
 +	int error;
 +
-+	nvt = devm_kzalloc(dev, sizeof(*nvt), GFP_KERNEL);
-+	if (!nvt)
++	if (spi->irq <= 0)
++		return dev_err_probe(dev, -EINVAL, "Interrupt is required\n");
++	if (spi->controller->flags & SPI_CONTROLLER_HALF_DUPLEX)
++		return dev_err_probe(dev, -EINVAL, "Full duplex SPI is required\n");
++	if (!device_property_present(dev, "panel"))
++		return dev_err_probe(dev, -EINVAL, "Panel reference is required\n");
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
 +		return -ENOMEM;
-+
-+	nvt->spi = spi;
-+	nvt->pen_enabled = pen_enable;
-+	mutex_init(&nvt->state_lock);
-+	INIT_WORK(&nvt->recovery_work, nvt_nt36523n_recovery_work);
-+	spi_set_drvdata(spi, nvt);
-+	nvt->tx_buf = devm_kzalloc(dev, NVT_XFER_MAX, GFP_KERNEL);
-+	if (!nvt->tx_buf)
-+		return -ENOMEM;
-+
-+	nvt->rx_buf = devm_kzalloc(dev, NVT_XFER_MAX, GFP_KERNEL);
-+	if (!nvt->rx_buf)
-+		return -ENOMEM;
-+
-+	nvt->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
-+	if (IS_ERR(nvt->reset_gpio))
-+		return dev_err_probe(dev, PTR_ERR(nvt->reset_gpio),
-+				     "failed to get reset GPIO\n");
-+
-+	error = device_property_read_string(dev, "firmware-name",
-+					    &nvt->firmware_name);
-+	if (error)
-+		return dev_err_probe(dev, error,
-+				     "failed to read firmware-name\n");
-+
-+	spi->mode = SPI_MODE_0;
++	ts->spi = spi;
++	ts->stylus_state = 0xff;
++	ts->pen_mode = pen_enabled;
++	ts->pen_battery = -1;
++	ts->pen_sensitivity = 100;
++	mutex_init(&ts->state_lock);
++	mutex_init(&ts->io_lock);
++	INIT_DELAYED_WORK(&ts->release_work, nvt_release_invalid_report);
++	INIT_DELAYED_WORK(&ts->startup_work, nvt_startup_work);
++	INIT_WORK(&ts->deferred_work, nvt_deferred_report);
++	spi_set_drvdata(spi, ts);
 +	spi->bits_per_word = 8;
++	spi->mode = SPI_MODE_0;
 +	error = spi_setup(spi);
 +	if (error)
-+		return dev_err_probe(dev, error, "failed to configure SPI\n");
-+	if (spi->irq <= 0)
-+		return dev_err_probe(dev, -EINVAL, "invalid interrupt\n");
-+
-+	error = devm_request_threaded_irq(dev, spi->irq, NULL,
-+					  nvt_nt36523n_irq,
-+					  IRQF_ONESHOT | IRQF_NO_AUTOEN |
-+					  IRQF_TRIGGER_RISING,
-+					  dev_name(dev), nvt);
++		return error;
++	error = nvt_setup_transfer_buffers(ts);
 +	if (error)
-+		return dev_err_probe(dev, error, "failed to request interrupt\n");
++		return error;
 +
-+	error = devm_device_add_group(dev, &nvt_nt36523n_attr_group);
++	error = device_property_read_string(dev, "firmware-name", &firmware_name);
 +	if (error)
-+		return dev_err_probe(dev, error, "failed to create sysfs attributes\n");
++		return dev_err_probe(dev, error, "Firmware name is required\n");
++	error = request_firmware(&ts->firmware, firmware_name, dev);
++	if (error)
++		return dev_err_probe(dev, error, "Cannot load touch firmware\n");
++	error = devm_add_action_or_reset(dev, nvt_release_firmware,
++					 (void *)ts->firmware);
++	if (error)
++		return error;
++	error = nvt_parse_firmware(ts);
++	if (error)
++		return dev_err_probe(dev, error, "Invalid firmware layout\n");
++	error = nvt_setup_input(ts);
++	if (error)
++		return error;
++	error = devm_request_threaded_irq(dev, spi->irq, NULL, nvt_irq,
++					  IRQF_ONESHOT | IRQF_NO_AUTOEN,
++					  dev_name(dev), ts);
++	if (error)
++		return error;
++	error = devm_add_action_or_reset(dev, nvt_cleanup, ts);
++	if (error)
++		return error;
 +
-+	nvt->panel_follower.funcs = &nvt_nt36523n_panel_funcs;
-+	return devm_drm_panel_add_follower(dev, &nvt->panel_follower);
++	device_init_wakeup(dev, device_property_read_bool(dev, "wakeup-source"));
++
++	ts->follower.funcs = &nvt_panel_funcs;
++	return devm_drm_panel_add_follower(dev, &ts->follower);
 +}
 +
-+static void nvt_nt36523n_remove(struct spi_device *spi)
-+{
-+	struct nvt_nt36523n *nvt = spi_get_drvdata(spi);
-+
-+	mutex_lock(&nvt->state_lock);
-+	nvt->stopping = true;
-+	if (nvt->running) {
-+		disable_irq(spi->irq);
-+		nvt->running = false;
-+		nvt_nt36523n_release_contacts(nvt);
-+	}
-+
-+	if (gpiod_set_value_cansleep(nvt->reset_gpio, 1))
-+		dev_err(&spi->dev, "failed to assert reset on remove\n");
-+	mutex_unlock(&nvt->state_lock);
-+	cancel_work_sync(&nvt->recovery_work);
-+}
-+
-+static void nvt_nt36523n_shutdown(struct spi_device *spi)
-+{
-+	struct nvt_nt36523n *nvt = spi_get_drvdata(spi);
-+
-+	mutex_lock(&nvt->state_lock);
-+	nvt->stopping = true;
-+	if (nvt->running) {
-+		disable_irq(spi->irq);
-+		nvt->running = false;
-+		nvt_nt36523n_release_contacts(nvt);
-+	}
-+
-+	if (gpiod_set_value_cansleep(nvt->reset_gpio, 1))
-+		dev_err(&spi->dev, "failed to assert reset on shutdown\n");
-+	mutex_unlock(&nvt->state_lock);
-+	cancel_work_sync(&nvt->recovery_work);
-+}
-+
-+static const struct of_device_id nvt_nt36523n_of_match[] = {
-+	{ .compatible = "novatek,nt36523n-spi" },
++static const struct of_device_id nvt_of_match[] = {
++	{ .compatible = "novatek,nt36523n-ts" },
 +	{ }
 +};
-+MODULE_DEVICE_TABLE(of, nvt_nt36523n_of_match);
++MODULE_DEVICE_TABLE(of, nvt_of_match);
 +
-+static const struct spi_device_id nvt_nt36523n_spi_ids[] = {
-+	{ "nt36523n-spi" },
++static const struct spi_device_id nvt_spi_ids[] = {
++	{ "nt36523n-ts" },
 +	{ }
 +};
-+MODULE_DEVICE_TABLE(spi, nvt_nt36523n_spi_ids);
++MODULE_DEVICE_TABLE(spi, nvt_spi_ids);
 +
-+static struct spi_driver nvt_nt36523n_driver = {
-+	.probe = nvt_nt36523n_probe,
-+	.remove = nvt_nt36523n_remove,
-+	.shutdown = nvt_nt36523n_shutdown,
-+	.id_table = nvt_nt36523n_spi_ids,
++static struct spi_driver nvt_driver = {
 +	.driver = {
-+		.name = "novatek-nt36523n-spi",
-+		.of_match_table = nvt_nt36523n_of_match,
++		.name = "novatek-nt36523n",
++		.of_match_table = nvt_of_match,
++		.pm = pm_sleep_ptr(&nvt_pm_ops),
++		.dev_groups = nvt_groups,
 +	},
++	.probe = nvt_probe,
++	.shutdown = nvt_shutdown,
++	.id_table = nvt_spi_ids,
 +};
-+module_spi_driver(nvt_nt36523n_driver);
++module_spi_driver(nvt_driver);
 +
-+MODULE_AUTHOR("dianqk");
 +MODULE_DESCRIPTION("Novatek NT36523N SPI touchscreen driver");
 +MODULE_LICENSE("GPL");
++MODULE_FIRMWARE("novatek/lenovo-tb320fc.bin");
++MODULE_FIRMWARE("novatek/novatek_ts_fw.bin");
++MODULE_FIRMWARE("novatek/novatek_ts_ultra_fw.bin");

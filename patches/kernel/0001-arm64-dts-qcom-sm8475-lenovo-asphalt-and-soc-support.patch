@@ -3,7 +3,7 @@ Subject: [PATCH] arm64: dts: qcom: Lenovo Legion Y700 (2023 / SM8475) board DTS,
 
 ---
 diff --git a/Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml b/Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml
-index 3169ac05e..4e03eccb7 100644
+index 3169ac0..4e03ecc 100644
 --- a/Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml
 +++ b/Documentation/devicetree/bindings/clock/qcom,gcc-sm8450.yaml
 @@ -47,25 +47,47 @@ properties:
@@ -55,7 +55,7 @@ index 3169ac05e..4e03eccb7 100644
        #reset-cells = <1>;
        #power-domain-cells = <1>;
 diff --git a/Documentation/devicetree/bindings/crypto/qcom,inline-crypto-engine.yaml b/Documentation/devicetree/bindings/crypto/qcom,inline-crypto-engine.yaml
-index 23bf98c2b..9db593e6c 100644
+index 23bf98c..9db593e 100644
 --- a/Documentation/devicetree/bindings/crypto/qcom,inline-crypto-engine.yaml
 +++ b/Documentation/devicetree/bindings/crypto/qcom,inline-crypto-engine.yaml
 @@ -47,6 +47,9 @@ properties:
@@ -69,7 +69,7 @@ index 23bf98c2b..9db593e6c 100644
  
    opp-table:
 diff --git a/Documentation/devicetree/bindings/display/msm/qcom,sm8450-mdss.yaml b/Documentation/devicetree/bindings/display/msm/qcom,sm8450-mdss.yaml
-index 747a2e966..05c07d375 100644
+index 747a2e9..05c07d3 100644
 --- a/Documentation/devicetree/bindings/display/msm/qcom,sm8450-mdss.yaml
 +++ b/Documentation/devicetree/bindings/display/msm/qcom,sm8450-mdss.yaml
 @@ -70,7 +70,9 @@ patternProperties:
@@ -85,10 +85,10 @@ index 747a2e966..05c07d375 100644
    - compatible
 diff --git a/Documentation/devicetree/bindings/input/touchscreen/novatek,nt36523n-spi.yaml b/Documentation/devicetree/bindings/input/touchscreen/novatek,nt36523n-spi.yaml
 new file mode 100644
-index 000000000..aed624661
+index 0000000..df29aa1
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/input/touchscreen/novatek,nt36523n-spi.yaml
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,79 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -106,15 +106,12 @@ index 000000000..aed624661
 +
 +properties:
 +  compatible:
-+    const: novatek,nt36523n-spi
++    const: novatek,nt36523n-ts
 +
 +  reg:
 +    maxItems: 1
 +
 +  interrupts:
-+    maxItems: 1
-+
-+  reset-gpios:
 +    maxItems: 1
 +
 +  firmware-name:
@@ -127,15 +124,20 @@ index 000000000..aed624661
 +
 +  touchscreen-size-x: true
 +  touchscreen-size-y: true
++  touchscreen-x-mm: true
++  touchscreen-y-mm: true
 +  touchscreen-inverted-x: true
 +  touchscreen-inverted-y: true
 +  touchscreen-swapped-x-y: true
++  wakeup-source: true
++
++  novatek,pen-support:
++    type: boolean
 +
 +required:
 +  - compatible
 +  - reg
 +  - interrupts
-+  - reset-gpios
 +  - firmware-name
 +  - panel
 +  - spi-max-frequency
@@ -152,20 +154,22 @@ index 000000000..aed624661
 +        #size-cells = <0>;
 +
 +        touchscreen@0 {
-+            compatible = "novatek,nt36523n-spi";
++            compatible = "novatek,nt36523n-ts";
 +            reg = <0>;
 +            spi-max-frequency = <9600000>;
 +            interrupts-extended = <&tlmm 21 IRQ_TYPE_EDGE_RISING>;
-+            reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
 +            firmware-name = "novatek/lenovo-tb320fc.bin";
 +            panel = <&panel>;
 +            touchscreen-size-x = <1600>;
 +            touchscreen-size-y = <2560>;
++            touchscreen-x-mm = <118>;
++            touchscreen-y-mm = <190>;
++            novatek,pen-support;
 +        };
 +    };
 +...
 diff --git a/Documentation/devicetree/bindings/media/qcom,sm8250-venus.yaml b/Documentation/devicetree/bindings/media/qcom,sm8250-venus.yaml
-index aca748e42..d58743e28 100644
+index aca748e..d58743e 100644
 --- a/Documentation/devicetree/bindings/media/qcom,sm8250-venus.yaml
 +++ b/Documentation/devicetree/bindings/media/qcom,sm8250-venus.yaml
 @@ -19,7 +19,9 @@ allOf:
@@ -218,7 +222,7 @@ index aca748e42..d58743e28 100644
  
 diff --git a/Documentation/devicetree/bindings/media/qcom,sm8450-camss.yaml b/Documentation/devicetree/bindings/media/qcom,sm8450-camss.yaml
 new file mode 100644
-index 000000000..f86fc4a62
+index 0000000..f86fc4a
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/media/qcom,sm8450-camss.yaml
 @@ -0,0 +1,515 @@
@@ -738,7 +742,7 @@ index 000000000..f86fc4a62
 +        };
 +    };
 diff --git a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
-index 49d2a5e8b..72b5c9657 100644
+index 49d2a5e..72b5c96 100644
 --- a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
 +++ b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
 @@ -60,6 +60,15 @@ properties:
@@ -758,7 +762,7 @@ index 49d2a5e8b..72b5c9657 100644
      description:
        Channel name used for the RPM communication
 diff --git a/Documentation/devicetree/bindings/phy/qcom,dsi-phy-7nm.yaml b/Documentation/devicetree/bindings/phy/qcom,dsi-phy-7nm.yaml
-index f397ba3fa..517c3ca0a 100644
+index f397ba3..517c3ca 100644
 --- a/Documentation/devicetree/bindings/phy/qcom,dsi-phy-7nm.yaml
 +++ b/Documentation/devicetree/bindings/phy/qcom,dsi-phy-7nm.yaml
 @@ -27,6 +27,7 @@ properties:
@@ -786,7 +790,7 @@ index f397ba3fa..517c3ca0a 100644
    - compatible
    - reg
 diff --git a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-usb43dp-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-usb43dp-phy.yaml
-index 8adfc7810..5b45e8963 100644
+index 8adfc78..5b45e89 100644
 --- a/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-usb43dp-phy.yaml
 +++ b/Documentation/devicetree/bindings/phy/qcom,sc8280xp-qmp-usb43dp-phy.yaml
 @@ -90,6 +90,12 @@ properties:
@@ -803,7 +807,7 @@ index 8adfc7810..5b45e8963 100644
      $ref: /schemas/graph.yaml#/properties/ports
  
 diff --git a/Documentation/devicetree/bindings/sound/cirrus,cs35l45.yaml b/Documentation/devicetree/bindings/sound/cirrus,cs35l45.yaml
-index 70f6c62ae..50267f26c 100644
+index 70f6c62..50267f2 100644
 --- a/Documentation/devicetree/bindings/sound/cirrus,cs35l45.yaml
 +++ b/Documentation/devicetree/bindings/sound/cirrus,cs35l45.yaml
 @@ -34,6 +34,10 @@ properties:
@@ -818,7 +822,7 @@ index 70f6c62ae..50267f26c 100644
      description: voltage regulator phandle for the VDD_A supply
  
 diff --git a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
-index 54168ef67..40457a487 100644
+index 54168ef..40457a4 100644
 --- a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
 +++ b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
 @@ -26,6 +26,7 @@ properties:
@@ -830,7 +834,7 @@ index 54168ef67..40457a487 100644
                - qcom,hawi-sndcard
                - qcom,kaanapali-sndcard
 diff --git a/Documentation/devicetree/bindings/ufs/qcom,sc7180-ufshc.yaml b/Documentation/devicetree/bindings/ufs/qcom,sc7180-ufshc.yaml
-index 3c407426d..dd97cdd1e 100644
+index 3c40742..dd97cdd 100644
 --- a/Documentation/devicetree/bindings/ufs/qcom,sc7180-ufshc.yaml
 +++ b/Documentation/devicetree/bindings/ufs/qcom,sc7180-ufshc.yaml
 @@ -38,6 +38,11 @@ properties:
@@ -885,7 +889,7 @@ index 3c407426d..dd97cdd1e 100644
  
  examples:
 diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
-index 1c86e7e98..6af92e2e2 100644
+index 1c86e7e..6af92e2 100644
 --- a/arch/arm64/boot/dts/qcom/Makefile
 +++ b/arch/arm64/boot/dts/qcom/Makefile
 @@ -371,6 +371,7 @@ dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-sony-xperia-edo-pdx206.dtb
@@ -897,7 +901,7 @@ index 1c86e7e98..6af92e2e2 100644
  dtb-$(CONFIG_ARCH_QCOM)	+= sm8350-microsoft-surface-duo2.dtb
  dtb-$(CONFIG_ARCH_QCOM)	+= sm8350-mtp.dtb
 diff --git a/arch/arm64/boot/dts/qcom/sm8450.dtsi b/arch/arm64/boot/dts/qcom/sm8450.dtsi
-index b8793482b..58b77330f 100644
+index b879348..58b7733 100644
 --- a/arch/arm64/boot/dts/qcom/sm8450.dtsi
 +++ b/arch/arm64/boot/dts/qcom/sm8450.dtsi
 @@ -942,6 +942,7 @@ gcc: clock-controller@100000 {
@@ -1177,10 +1181,10 @@ index b8793482b..58b77330f 100644
  			reg = <0 0x0ade0000 0 0x20000>;
 diff --git a/arch/arm64/boot/dts/qcom/sm8475-lenovo-asphalt.dts b/arch/arm64/boot/dts/qcom/sm8475-lenovo-asphalt.dts
 new file mode 100644
-index 000000000..3e7e13af9
+index 0000000..aa4eb59
 --- /dev/null
 +++ b/arch/arm64/boot/dts/qcom/sm8475-lenovo-asphalt.dts
-@@ -0,0 +1,1762 @@
+@@ -0,0 +1,1749 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2026, The Linux Foundation. All rights reserved.
@@ -1862,22 +1866,24 @@ index 000000000..3e7e13af9
 +	status = "okay";
 +
 +	touchscreen@0 {
-+		compatible = "novatek,nt36523n-spi";
++		compatible = "novatek,nt36523n-ts";
 +		reg = <0>;
 +		spi-max-frequency = <9600000>;
 +
 +		interrupt-parent = <&tlmm>;
 +		interrupts = <21 IRQ_TYPE_EDGE_RISING>;
-+		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
 +		firmware-name = "novatek/lenovo-tb320fc.bin";
 +		panel = <&display_panel>;
 +
-+		pinctrl-0 = <&ts_reset_active>, <&ts_int_active>;
-+		pinctrl-1 = <&ts_reset_suspend>, <&ts_int_suspend>;
++		pinctrl-0 = <&ts_int_active>;
++		pinctrl-1 = <&ts_int_suspend>;
 +		pinctrl-names = "default", "sleep";
 +
-+		touchscreen-size-x = <16001>;
-+		touchscreen-size-y = <25601>;
++		touchscreen-size-x = <1600>;
++		touchscreen-size-y = <2560>;
++		touchscreen-x-mm = <118>;
++		touchscreen-y-mm = <190>;
++		novatek,pen-support;
 +	};
 +};
 +
@@ -2540,23 +2546,8 @@ index 000000000..3e7e13af9
 +		output-disable;
 +	};
 +
-+	ts_reset_active: touchscreen-reset-active-state {
-+		pins = "gpio20";
-+		function = "gpio";
-+		drive-strength = <8>;
-+		bias-pull-up;
-+		output-low;
-+	};
-+
 +	ts_int_suspend: touchscreen-int-suspend-state {
 +		pins = "gpio21";
-+		function = "gpio";
-+		drive-strength = <2>;
-+		bias-pull-down;
-+	};
-+
-+	ts_reset_suspend: touchscreen-reset-suspend-state {
-+		pins = "gpio20";
 +		function = "gpio";
 +		drive-strength = <2>;
 +		bias-pull-down;
@@ -2945,7 +2936,7 @@ index 000000000..3e7e13af9
 +};
 diff --git a/arch/arm64/boot/dts/qcom/sm8475.dtsi b/arch/arm64/boot/dts/qcom/sm8475.dtsi
 new file mode 100644
-index 000000000..c714a66ad
+index 0000000..c714a66
 --- /dev/null
 +++ b/arch/arm64/boot/dts/qcom/sm8475.dtsi
 @@ -0,0 +1,124 @@
@@ -3074,7 +3065,7 @@ index 000000000..c714a66ad
 +	compatible = "qcom,sm8475-videocc";
 +};
 diff --git a/drivers/clk/qcom/camcc-sm8450.c b/drivers/clk/qcom/camcc-sm8450.c
-index 4025db23d..ff33c6978 100644
+index 4025db2..ff33c69 100644
 --- a/drivers/clk/qcom/camcc-sm8450.c
 +++ b/drivers/clk/qcom/camcc-sm8450.c
 @@ -834,7 +834,7 @@ static struct clk_rcg2 cam_cc_bps_clk_src = {
@@ -3474,7 +3465,7 @@ index 4025db23d..ff33c6978 100644
  };
  
 diff --git a/drivers/clk/qcom/gcc-sm8450.c b/drivers/clk/qcom/gcc-sm8450.c
-index b18bb3488..423f7151c 100644
+index b18bb34..423f715 100644
 --- a/drivers/clk/qcom/gcc-sm8450.c
 +++ b/drivers/clk/qcom/gcc-sm8450.c
 @@ -1068,7 +1068,7 @@ static const struct freq_tbl sm8475_ftbl_gcc_ufs_phy_axi_clk_src[] = {
@@ -3504,7 +3495,7 @@ index b18bb3488..423f7151c 100644
  
  static const struct of_device_id gcc_sm8450_match_table[] = {
 diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
-index 371ca1fe9..368aeb9b3 100644
+index 371ca1f..368aeb9 100644
 --- a/drivers/cpufreq/cpufreq-dt-platdev.c
 +++ b/drivers/cpufreq/cpufreq-dt-platdev.c
 @@ -184,6 +184,7 @@ static const struct of_device_id blocklist[] __initconst = {
@@ -3516,7 +3507,7 @@ index 371ca1fe9..368aeb9b3 100644
  	{ .compatible = "qcom,sm8550", },
  	{ .compatible = "qcom,sm8650", },
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
-index 7364931da..4ae394fbe 100644
+index 7364931..4ae394f 100644
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
 @@ -266,9 +266,11 @@ config QCOM_COINCELL
@@ -3532,7 +3523,7 @@ index 7364931da..4ae394fbe 100644
  	  Provides a communication mechanism that allows for clients to
  	  make remote method invocations across processor boundary to
 diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
-index 3802b134a..cfa720ac5 100644
+index 3802b13..cfa720a 100644
 --- a/drivers/misc/fastrpc.c
 +++ b/drivers/misc/fastrpc.c
 @@ -17,6 +17,7 @@
@@ -3631,7 +3622,7 @@ index 3802b134a..cfa720ac5 100644
  	spin_lock_irqsave(&cctx->lock, flags);
  	cctx->rpdev = NULL;
 diff --git a/drivers/pinctrl/qcom/Kconfig.msm b/drivers/pinctrl/qcom/Kconfig.msm
-index 42875457b..6f365094d 100644
+index 4287545..6f36509 100644
 --- a/drivers/pinctrl/qcom/Kconfig.msm
 +++ b/drivers/pinctrl/qcom/Kconfig.msm
 @@ -552,6 +552,14 @@ config PINCTRL_SM8450
@@ -3650,7 +3641,7 @@ index 42875457b..6f365094d 100644
  	tristate "Qualcomm SM8550 pin controller driver"
  	depends on ARM64 || COMPILE_TEST
 diff --git a/drivers/pinctrl/qcom/Makefile b/drivers/pinctrl/qcom/Makefile
-index 43ecd246a..af50c95a9 100644
+index 43ecd24..af50c95 100644
 --- a/drivers/pinctrl/qcom/Makefile
 +++ b/drivers/pinctrl/qcom/Makefile
 @@ -76,6 +76,7 @@ obj-$(CONFIG_PINCTRL_SM8250_LPASS_LPI) += pinctrl-sm8250-lpass-lpi.o
@@ -3663,7 +3654,7 @@ index 43ecd246a..af50c95a9 100644
  obj-$(CONFIG_PINCTRL_SM8650) += pinctrl-sm8650.o
 diff --git a/drivers/pinctrl/qcom/pinctrl-sm8475.c b/drivers/pinctrl/qcom/pinctrl-sm8475.c
 new file mode 100644
-index 000000000..6f1aa51de
+index 0000000..6f1aa51
 --- /dev/null
 +++ b/drivers/pinctrl/qcom/pinctrl-sm8475.c
 @@ -0,0 +1,1706 @@
@@ -5374,7 +5365,7 @@ index 000000000..6f1aa51de
 +MODULE_DESCRIPTION("Qualcomm SM8475 TLMM driver");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/soc/qcom/qcom_pd_mapper.c b/drivers/soc/qcom/qcom_pd_mapper.c
-index 64ca99d7f..710e94912 100644
+index 64ca99d..710e949 100644
 --- a/drivers/soc/qcom/qcom_pd_mapper.c
 +++ b/drivers/soc/qcom/qcom_pd_mapper.c
 @@ -660,6 +660,7 @@ static const struct of_device_id qcom_pdm_domains[] __maybe_unused = {
@@ -5386,7 +5377,7 @@ index 64ca99d7f..710e94912 100644
  	{ .compatible = "qcom,sm8650", .data = sm8550_domains, },
  	{ .compatible = "qcom,sm8750", .data = sm8550_domains, },
 diff --git a/drivers/soc/qcom/ubwc_config.c b/drivers/soc/qcom/ubwc_config.c
-index 23901a4c5..704324d49 100644
+index 23901a4..704324d 100644
 --- a/drivers/soc/qcom/ubwc_config.c
 +++ b/drivers/soc/qcom/ubwc_config.c
 @@ -161,6 +161,7 @@ static const struct of_device_id qcom_ubwc_configs[] __maybe_unused = {

@@ -11,8 +11,8 @@ The **Requires** column below explicitly separates what comes directly from this
 | Subsystem | Status | Driver / Stack | Requires | Notes |
 |---|---|---|---|---|
 | Display (2560×1600) | ✅ Working | `panel-novatek-nt36523`, `ktz8866`, `msm` DPU | Kernel + DTS | Seamless zero-black-screen DFPS VFP switching across 48 / 60 / 120 / 144 Hz (patch `0011`), hardware CABC/HBM, DRM 3×3 CTM color matrix |
-| Multi-Touch | ✅ Working | `novatek-nt36523n-spi` | Kernel + touch firmware | Syncs with refresh-rate changes; wake packet sequence hardened across suspend |
-| Active Stylus | 🟡 Untested | `novatek-nt36523n-spi` (`pen_enable`) | Kernel + touch firmware | SPI protocol (`0x7b 0x01`), 4096 pressure, ±60° tilt, hover, 2 side buttons implemented; no physical pen test yet |
+| Multi-Touch | ✅ Working | `novatek-nt36523n` | Kernel + touch firmware | Syncs with refresh-rate changes; wake packet sequence hardened across suspend |
+| Active Stylus | ✅ Working | `novatek-nt36523n` (`pen-support`) | Kernel + touch firmware + 120 Hz panel timing | Verified with Lenovo Tab Pen Plus (`17ef:617f`): 4096 pressure levels, ±60° tilt, hover, side buttons and rotation-aware pen mapping; panel must use 120 Hz timing for pen coordinates |
 | GPU (Adreno 730) | ✅ Working | `msm` + Mesa `26.2.4` Turnip / Freedreno | Kernel + ZAP firmware + Mesa | Vulkan 1.4 / GLES 3.2 up to 900 MHz (`TURBO_L1`); patch `0009` fixes UBWC restore, GMU HFI IRQ bit-stealing, and SMMU fault AB-BA deadlock; global `TU_DEBUG=flushall` no longer needed on Mesa 26.2.4 |
 | Video Encode (VPU20) | ✅ Working | `qcom-iris` + `iris_secure_arp.c` | Kernel + `vpu20_4v.mbn` | H.264 / HEVC via static 2 MiB `no-map` Secure ARP pool (`&iris` keeps `dma-coherent`), 128-px width alignment required ([details](VPU20-HW-ENCODE-AND-SDAM-RTC.md)) |
 | Video Decode (Iris) | ✅ Working | `qcom-iris` V4L2 M2M + `qcom-va-driver` | Kernel + `vpu20_4v.mbn` (+ userspace `0006` for browser 8K30) | 4K60 100 Mbps HEVC zero drops in `mpv`; browser 4K60/8K30 fast-path needs userspace patch `0006` |
@@ -34,7 +34,7 @@ The **Requires** column below explicitly separates what comes directly from this
 ## Known Hardware & Firmware Limits
 
 1. **VPU20 hardware encode alignment**: `vpu20_4v.mbn` requires 128-pixel output width alignment for hardware H.264 / HEVC encoding.
-2. **Active stylus (`NT36523N`)**: Kernel scanning and input reporting are wired in patch `0003`, but real-pen validation is still pending.
+2. **Active stylus (`NT36523N`)**: Patch `0003` now carries the updated `novatek-nt36523n` driver adapted from [lenovo-basements/lenovo-sm8475-mainline](https://github.com/lenovo-basements/lenovo-sm8475-mainline), plus a rotation-aware pen size fix; verified on a Lenovo Tab Pen Plus (pressure, tilt, hover, side buttons). Pen coordinates require the panel to run at 120 Hz on this firmware; 144 Hz reports `stylus_state` but no coordinates. Pen mode is off by default; enable it via the device's `pen_mode` sysfs attribute or `novatek_nt36523n.pen_enabled=1`.
 3. **10-bit `p010` zero-copy DMABUF on Turnip**: Direct `vaapi[p010]` DMABUF import into Turnip Vulkan can currently trigger an SMMU/GPU reset on SM8475; use `mpv --hwdec=vaapi-copy` for 10-bit HEVC until upstream Turnip matures.
 4. **Short-edge `SC2150` (`adsp.b14`) VCONN bug**: Lenovo's signed ADSP firmware toggles VCONN before CC polarity while leaving DRP enabled, causing cold-start pass-through controllers (`CC1=Ra, CC2=Rd`) to drop every 2.5 ms on both Android and Linux. Hardware details and software workaround are documented in [SHORT-EDGE-USB-AND-G8-FIX.md](SHORT-EDGE-USB-AND-G8-FIX.md).
 5. **Proprietary firmware excluded**: Qualcomm, Lenovo, Cirrus Logic, and Novatek binary blobs and per-unit `persist` calibration data are not distributed here; extract them from your own tablet.

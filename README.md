@@ -42,7 +42,7 @@ The table below covers only what this kernel tree and its 9 companion userspace 
 | Hardware | Status | Notes |
 |---|---|---|
 | Display & touch | ✅ | 2560×1600 with seamless zero-black-screen DFPS VFP switching across 48 / 60 / 120 / 144 Hz (patch 0011; unified 144 Hz DSI clock, TDDI touch stays in sync). Hardware CABC/HBM and DPU 3×3 color matrix (DRM CTM) exposed |
-| Active stylus | 🟡 | NT36523N SPI driver implemented in patch 0003 (pressure, tilt, hover, side buttons), but I do not have a physical pen to test it yet |
+| Active stylus | ✅ | NT36523N SPI driver updated in patch 0003 (pressure, tilt, hover, side buttons, rotation-aware mapping); verified with Lenovo Tab Pen Plus pressure/tilt/hover, panel must run at 120 Hz for pen coordinates. Pen mode is off by default; enable it via the device's `pen_mode` sysfs attribute or `novatek_nt36523n.pen_enabled=1` |
 | GPU | ✅ | Adreno 730 up to 900 MHz. Patch 0009 fixes UBWC restore, GMU HFI IRQ races, and fault-capture deadlocks; with Mesa 26.2.4, global `TU_DEBUG=flushall` is no longer needed |
 | Storage | ✅ | UFS 3.1 with 850 MHz OPP (~1.4–1.6 GB/s cold sequential read), tested across `s2idle` resume |
 | Video decode | ✅ | Iris VA-API decodes 100 Mbps 4K60 HEVC with zero drops; smooth browser 8K30 needs userspace patch 0006 |
